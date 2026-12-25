@@ -868,3 +868,182 @@ export default {
     return stub.fetch(request);
   },
 };
+
+import PANEL from "./panel.js";
+
+const PANEL_PASS = "MLT15.9VersonASRT23.7719.34Galaxy";
+const PAGE = 20;
+const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
+const msgKey = (n) => "m:" + String(n).padStart(10, "0");
+const original = {
+  fetch: ChatRoom.prototype.fetch,
+  handleSession: ChatRoom.prototype.handleSession,
+  broadcast: ChatRoom.prototype.broadcast,
+};
+
+function loadExtra(room) {
+  room.extra ||= (async () => {
+    await room.ready;
+    room.panels = new Set();
+    room.seq = (await room.ctx.storage.get("seq")) || 0;
+    room.until = (await room.ctx.storage.get("until")) || {};
+  })();
+  return room.extra;
+}
+
+function banMs(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (v === "inf") return 0;
+  const m = v.match(/^(\d+)\s*([smhdw])$/);
+  return m && Number(m[1]) > 0 ? Number(m[1]) * UNITS[m[2]] : null;
+}
+
+ChatRoom.prototype.prune = function () {
+  for (const [name, end] of Object.entries(this.until)) {
+    if (this.bannedUsers.has(name) && Date.now() < end) continue;
+    if (this.bannedUsers.delete(name)) this.saveBanned();
+    delete this.until[name];
+    this.saveKey("until", this.until);
+  }
+};
+
+ChatRoom.prototype.changed = function () {
+  for (const ws of this.panels || []) reply(ws, { type: "changed" });
+};
+
+ChatRoom.prototype.handleSession = function (socket, ip) {
+  let held = false;
+  const ws = {
+    accept: () => socket.accept(),
+    addEventListener: (type, fn) => socket.addEventListener(type, fn),
+    close: () => {
+      if (!held) socket.close();
+    },
+    send: (payload) => {
+      if (payload !== '{"error":"banned"}') return socket.send(payload);
+      if (held) return;
+      held = true;
+      setTimeout(() => {
+        try {
+          socket.send(payload);
+          socket.close();
+        } catch (e) {}
+      }, 8000);
+    },
+  };
+  socket.addEventListener("message", () => this.prune());
+  original.handleSession.call(this, ws, ip);
+};
+
+ChatRoom.prototype.broadcast = function (payload, excludeWs) {
+  original.broadcast.call(this, payload, excludeWs);
+  if (payload.startsWith('{"type":"message"')) {
+    this.seq += 1;
+    this.ctx.storage.put({ [msgKey(this.seq)]: JSON.parse(payload), seq: this.seq });
+    this.changed();
+  }
+};
+
+const saveReportsOriginal = ChatRoom.prototype.saveReports;
+ChatRoom.prototype.saveReports = async function () {
+  for (const r of this.reports) r.id ||= crypto.randomUUID();
+  await saveReportsOriginal.call(this);
+  this.changed();
+};
+
+ChatRoom.prototype.fetch = async function (request) {
+  await loadExtra(this);
+  const path = new URL(request.url).pathname;
+  const upgrade = request.headers.get("Upgrade") === "websocket";
+  if (!upgrade && (path === "/" || path === "/panel")) {
+    return new Response(PANEL, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
+  if (upgrade && path === "/panel-ws") {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    this.panelSession(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  return original.fetch.call(this, request);
+};
+
+ChatRoom.prototype.panelSession = function (ws) {
+  const gone = () => this.panels.delete(ws);
+  ws.addEventListener("close", gone);
+  ws.addEventListener("error", gone);
+  ws.addEventListener("message", async (event) => {
+    let d;
+    try {
+      d = JSON.parse(event.data);
+    } catch (e) {
+      return;
+    }
+    if (d.key !== (this.env.PANEL_PASSWORD || PANEL_PASS)) return reply(ws, { type: "denied" });
+    this.panels.add(ws);
+    this.prune();
+    for (const r of this.reports) r.id ||= crypto.randomUUID();
+    if (d.action === "punish") {
+      reply(ws, { type: "result", ...(await this.panelPunish(d)) });
+    } else if (d.action === "dismiss") {
+      this.reports = this.reports.filter((r) => r.id !== d.reportId);
+      await this.saveReports();
+      reply(ws, { type: "result", ok: true, msg: "تم إغلاق البلاغ" });
+    } else {
+      const pages = Math.max(1, Math.ceil(this.seq / PAGE));
+      const page = Math.min(pages, Math.max(1, Math.floor(Number(d.page)) || pages));
+      const found = await this.ctx.storage.list({ start: msgKey((page - 1) * PAGE + 1), end: msgKey(page * PAGE + 1) });
+      reply(ws, { type: "state", asked: d.page, page, pages, messages: [...found.values()], reports: [...this.reports].reverse() });
+    }
+  });
+};
+
+ChatRoom.prototype.panelPunish = async function ({ kind, target, reason, duration, reportId }) {
+  const name = String(target || "").trim();
+  const lower = name.toLowerCase();
+  const why = String(reason || "").trim().slice(0, 200) || KICK_MESSAGE;
+  const fail = (msg) => ({ ok: false, msg });
+  if (!name) return fail("حدّد رسالة أو اكتب اسم المستخدم");
+  if (lower === this.ownerLower() && ["kick", "ban", "mute"].includes(kind)) return fail("لا يمكن معاقبة المالك");
+  const online = [...this.sessions].filter(([, s]) => s.username && s.username.toLowerCase() === lower);
+  const kicked = (style) => {
+    for (const [ws, s] of online) reply(ws, { error: "kicked", target: s.username, reason: why, style });
+  };
+  let msg;
+  if (kind === "kick") {
+    if (!online.length) return fail(name + " غير متصل حاليًا");
+    kicked("kick");
+    msg = "تم طرد " + name;
+  } else if (kind === "ban") {
+    const ms = banMs(duration);
+    if (ms === null) return fail("مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf");
+    this.bannedUsers.add(lower);
+    if (ms) this.until[lower] = Date.now() + ms;
+    else delete this.until[lower];
+    await this.saveBanned();
+    await this.saveKey("until", this.until);
+    kicked("ban");
+    msg = "تم حظر " + name + (online.length ? "" : " (غير متصل الآن)");
+  } else if (kind === "unban") {
+    if (!this.bannedUsers.delete(lower)) return fail(name + " غير محظور");
+    delete this.until[lower];
+    await this.saveBanned();
+    await this.saveKey("until", this.until);
+    msg = "تم فك الحظر عن " + name;
+  } else if (kind === "mute") {
+    this.gmuted.add(lower);
+    await this.saveGmuted();
+    for (const [ws] of online) reply(ws, { type: "system", message: "تم كتمك، السبب: " + why });
+    msg = "تم كتم " + name;
+  } else if (kind === "unmute") {
+    if (!this.gmuted.delete(lower)) return fail(name + " غير مكتوم");
+    await this.saveGmuted();
+    msg = "تم فك الكتم عن " + name;
+  } else {
+    return fail("أمر غير معروف");
+  }
+  if (reportId && !kind.startsWith("un")) {
+    this.reports = this.reports.filter((r) => r.id !== reportId);
+    await this.saveReports();
+  }
+  return { ok: true, msg };
+};
