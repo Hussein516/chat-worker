@@ -869,8 +869,6 @@ export default {
   },
 };
 
-import PANEL from "./panel.js";
-
 const PANEL_PASS = "MLT15.9VersonASRT23.7719.34Galaxy";
 const PAGE = 20;
 const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
@@ -955,9 +953,6 @@ ChatRoom.prototype.fetch = async function (request) {
   await loadExtra(this);
   const path = new URL(request.url).pathname;
   const upgrade = request.headers.get("Upgrade") === "websocket";
-  if (!upgrade && (path === "/" || path === "/panel")) {
-    return new Response(PANEL, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
-  }
   if (upgrade && path === "/panel-ws") {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
