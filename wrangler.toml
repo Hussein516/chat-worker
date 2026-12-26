@@ -13,5 +13,6 @@ new_sqlite_classes = ["ChatRoom"]
 
 [vars]
 OWNER_USERNAME = "maalek_1234"
-OWNER_TOKEN = "ĵq7s51ìendþwĝs8111NH"
+OWNER_TOKEN = "CHANGE_ME"
 PANEL_PASSWORD = "MLT15.9VersonASRT23.7719.34Galaxy"
+MEDIA_HOSTS = "files.catbox.moe,litter.catbox.moe"
