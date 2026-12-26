@@ -1,32 +1,81 @@
 import { DurableObject } from "cloudflare:workers";
 
-const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
+export const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
 const HISTORY_LIMIT = 30;
 const MAX_REPORTS = 200;
 const RATE_LIMIT_PER_USER = 15;
 const RATE_LIMIT_WINDOW_MS = 10000;
 const PING_INTERVAL_MS = 25000;
 const STALE_MS = 70000;
-const MAX_USERNAME_LEN = 32;
+const MAX_NAME_LEN = 32;
 const MAX_MESSAGE_LEN = 300;
-const AUTH_TIMEOUT_MS = 3000;
+const MAX_BIO_LEN = 150;
+const MAX_PACKET_LEN = 4000;
+const BAN_DELAY_MS = 8000;
+const HIDE_AFTER_REPORTS = 3;
+const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
+const MEDIA_TYPES = { image: /\.(png|jpe?g)$/i, audio: /\.(mp3|ogg|wav)$/i };
+const REPORT_KINDS = ["text", "image", "audio", "avatar", "bio"];
+const COMMANDS = ["help", "list", "users", "kick", "kickall", "ban", "unban", "gmute", "gunmute", "makeadmin", "makeadmin1", "makeadmin2", "makeadmin3", "demote"];
+const ADMIN_TAIL = "mamamamamammmamalllllllllllllllll";
+const TOKEN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ĵìþŵĝ";
 
 const SCRIPT_SOURCES = [
-  "https://gist.githubusercontent.com/Hussein516/639729fccb66180848cf5364ce71870f/raw/626e5f6c464b0ea79530d983cb5fd70ab8c056b1/chat.lua",
-  "https://cdn.jsdelivr.net/gh/Hussein516/Script@main/Idk",
   "https://raw.githubusercontent.com/Hussein516/Script/main/Idk",
+  "https://cdn.jsdelivr.net/gh/Hussein516/Script@main/Idk",
 ];
 
-const EMBEDDED_SCRIPT_FALLBACK =
-  "warn('[Chat] فشل تحميل السكربت من Worker')\n";
+const EMBEDDED_SCRIPT_FALLBACK = "warn('[Chat] فشل تحميل السكربت من Worker')\n";
 
-function reply(ws, payload) {
+export function reply(ws, payload) {
   try {
     ws.send(JSON.stringify(payload));
   } catch (e) {}
 }
 
+function shut(ws) {
+  try {
+    ws.close();
+  } catch (e) {}
+}
+
+function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+function shiftDigits(text) {
+  return text.replace(/[0-9]/g, (d) => String((Number(d) + 1) % 10));
+}
+
+function ownerTransform(raw) {
+  return shiftDigits(raw) + "NH";
+}
+
+function adminTransform(raw, rank) {
+  let index = 0;
+  const mixed = (shiftDigits(raw) + ADMIN_TAIL).replace(/[A-Za-z]/g, (c) => {
+    if (index++ % 2 === 0) return c;
+    const start = c <= "Z" ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - start + 1) % 26) + start);
+  });
+  return mixed + rank;
+}
+
+async function sha256(text) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomToken() {
+  const values = crypto.getRandomValues(new Uint32Array(40));
+  return Array.from(values, (v) => TOKEN_CHARS[v % TOKEN_CHARS.length]).join("");
+}
+
 async function serveScript() {
+  const headers = {
+    "content-type": "text/plain; charset=utf-8",
+    "access-control-allow-origin": "*",
+  };
   for (const url of SCRIPT_SOURCES) {
     try {
       const res = await fetch(url, {
@@ -36,25 +85,12 @@ async function serveScript() {
       if (res.ok) {
         const text = await res.text();
         if (text && text.length > 100) {
-          return new Response(text, {
-            status: 200,
-            headers: {
-              "content-type": "text/plain; charset=utf-8",
-              "cache-control": "public, max-age=60",
-              "access-control-allow-origin": "*",
-            },
-          });
+          return new Response(text, { status: 200, headers: { ...headers, "cache-control": "public, max-age=60" } });
         }
       }
     } catch (e) {}
   }
-  return new Response(EMBEDDED_SCRIPT_FALLBACK, {
-    status: 200,
-    headers: {
-      "content-type": "text/plain; charset=utf-8",
-      "access-control-allow-origin": "*",
-    },
-  });
+  return new Response(EMBEDDED_SCRIPT_FALLBACK, { status: 200, headers });
 }
 
 export class ChatRoom extends DurableObject {
@@ -64,34 +100,24 @@ export class ChatRoom extends DurableObject {
     this.sessions = new Map();
     this.messages = [];
     this.bannedUsers = new Set();
-    this.admins = new Set();
     this.gmuted = new Set();
+    this.ranks = {};
+    this.until = {};
+    this.muteUntil = {};
     this.reports = [];
     this.pingTimer = null;
     this.ready = this.loadState();
   }
 
   async loadState() {
-    try {
-      const banned = await this.ctx.storage.get("banned");
-      if (Array.isArray(banned)) {
-        this.bannedUsers = new Set(banned.map((u) => String(u).toLowerCase()));
-      }
-      const admins = await this.ctx.storage.get("admins");
-      if (Array.isArray(admins)) {
-        this.admins = new Set(admins.map((u) => String(u).toLowerCase()));
-      }
-      const gmuted = await this.ctx.storage.get("gmuted");
-      if (Array.isArray(gmuted)) {
-        this.gmuted = new Set(gmuted.map((u) => String(u).toLowerCase()));
-      }
-      const reports = await this.ctx.storage.get("reports");
-      if (Array.isArray(reports)) {
-        this.reports = reports;
-      }
-    } catch (e) {
-      this.bannedUsers = new Set();
-    }
+    const get = async (key, fallback) => (await this.ctx.storage.get(key)) || fallback;
+    this.bannedUsers = new Set((await get("banned", [])).map((u) => String(u).toLowerCase()));
+    this.gmuted = new Set((await get("gmuted", [])).map((u) => String(u).toLowerCase()));
+    this.ranks = await get("ranks", {});
+    this.until = await get("until", {});
+    this.muteUntil = await get("muteUntil", {});
+    this.reports = await get("reports", []);
+    for (const r of this.reports) r.id ||= crypto.randomUUID();
   }
 
   async saveKey(key, value) {
@@ -102,112 +128,153 @@ export class ChatRoom extends DurableObject {
 
   async saveBanned() {
     await this.saveKey("banned", Array.from(this.bannedUsers));
+    await this.saveKey("until", this.until);
   }
 
-  async saveAdmins() {
-    await this.saveKey("admins", Array.from(this.admins));
-  }
-
-  async saveGmuted() {
+  async saveMuted() {
     await this.saveKey("gmuted", Array.from(this.gmuted));
+    await this.saveKey("muteUntil", this.muteUntil);
   }
 
   async saveReports() {
     await this.saveKey("reports", this.reports);
   }
 
+  async persist() {}
+
+  async record() {}
+
+  changed() {}
+
+  async prune() {
+    const now = Date.now();
+    for (const [name, end] of Object.entries(this.until)) {
+      if (this.bannedUsers.has(name) && now < end) continue;
+      this.bannedUsers.delete(name);
+      delete this.until[name];
+      await this.saveBanned();
+    }
+    for (const [name, end] of Object.entries(this.muteUntil)) {
+      if (this.gmuted.has(name) && now < end) continue;
+      this.gmuted.delete(name);
+      delete this.muteUntil[name];
+      await this.saveMuted();
+    }
+  }
+
   containsLink(text) {
     if (!text) return false;
-    return /(?:https?:\/\/|www\.)\S+|\bdiscord\.gg\/\S+|\b(?:t\.me|telegram\.me)\/\S+/i.test(
-      text
-    );
+    return /(?:https?:\/\/|www\.)\S+|\bdiscord\.gg\/\S+|\b(?:t\.me|telegram\.me)\/\S+/i.test(text);
   }
 
-  getOwnerUsername() {
-    return (this.env && this.env.OWNER_USERNAME) || "maalek_1234";
+  cleanSrc(raw, kind) {
+    const value = String(raw || "").trim();
+    if (/^\d{3,20}$/.test(value)) return value;
+    let url;
+    try {
+      url = new URL(value);
+    } catch (e) {
+      return "";
+    }
+    const hosts = String(this.env.MEDIA_HOSTS || "files.catbox.moe,litter.catbox.moe")
+      .split(",")
+      .map((h) => h.trim().toLowerCase());
+    if (url.protocol !== "https:" || !hosts.includes(url.hostname)) return "";
+    if (!MEDIA_TYPES[kind].test(url.pathname) || url.href.length > 200) return "";
+    return url.href;
   }
 
-  getOwnerToken() {
-    return (this.env && this.env.OWNER_TOKEN) || "";
+  cleanMedia(media) {
+    if (!media || (media.kind !== "image" && media.kind !== "audio")) return null;
+    const src = this.cleanSrc(media.src, media.kind);
+    if (!src) return null;
+    if (media.kind === "audio") return { kind: "audio", src };
+    const size = (v) => Math.min(4096, Math.max(16, Math.floor(Number(v)) || 256));
+    return { kind: "image", src, w: size(media.w), h: size(media.h) };
   }
 
-  normalizeToken(t) {
-    return String(t || "").normalize("NFC");
+  ownerName() {
+    return this.env.OWNER_USERNAME || "maalek_1234";
   }
 
   ownerLower() {
-    return this.getOwnerUsername().toLowerCase();
+    return this.ownerName().toLowerCase();
   }
 
-  roleOfName(name) {
-    const n = String(name || "").toLowerCase();
-    if (n === this.ownerLower()) return "owner";
-    if (this.admins.has(n)) return "admin";
-    return "member";
+  isOwnerToken(raw) {
+    const secret = String(this.env.OWNER_TOKEN || "").normalize("NFC");
+    if (secret.length < 20 || typeof raw !== "string") return false;
+    return ownerTransform(raw.trim()).normalize("NFC") === secret;
   }
 
-  roleOfSession(s) {
-    if (s.isOwner) return "owner";
-    return this.roleOfName(s.username);
+  rankOf(session) {
+    return session.isOwner ? 4 : session.rank;
   }
 
-  canAct(actor, actorRole, target) {
-    if (actorRole === "owner") return true;
-    if (actorRole === "admin") {
-      return target !== actor && this.roleOfSession(target) === "member";
-    }
-    return false;
+  roleOf(session) {
+    const rank = this.rankOf(session);
+    return rank === 4 ? "owner" : rank > 0 ? "admin" : "member";
   }
 
-  findExact(name) {
-    const n = String(name || "").toLowerCase();
-    for (const [, s] of this.sessions) {
-      if (s.username && s.username.toLowerCase() === n) return s;
-    }
-    return null;
+  canAct(actor, target) {
+    const rank = this.rankOf(actor);
+    return rank === 4 || rank > this.rankOf(target);
   }
 
-  pushRole(lowerName, shownName) {
-    const role = this.roleOfName(lowerName);
-    for (const [ws, s] of this.sessions) {
-      if (s.username && s.username.toLowerCase() === lowerName && !s.isOwner) {
-        reply(ws, { type: "role", role });
-      }
-    }
-    this.broadcast(
-      JSON.stringify({ type: "role_update", username: shownName, role }),
-      null
-    );
+  reach(a, b) {
+    return a === b || (a.scope === "global" && b.scope === "global") || (a.room !== "" && a.room === b.room);
+  }
+
+  joined() {
+    return [...this.sessions].filter(([, s]) => s.username);
+  }
+
+  online(name) {
+    const lower = String(name || "").toLowerCase();
+    return this.joined().filter(([, s]) => s.username.toLowerCase() === lower);
+  }
+
+  kickList(list, reason, style) {
+    for (const [ws, s] of list) reply(ws, { error: "kicked", target: s.username, reason, style });
+  }
+
+  lastMessage(name) {
+    const lower = String(name || "").toLowerCase();
+    const found = [...this.messages].reverse().find((m) => m.username.toLowerCase() === lower);
+    return found ? found.message || found.media?.src || "" : "";
   }
 
   removeSession(ws) {
     const s = this.sessions.get(ws);
     if (!s) return;
     this.sessions.delete(ws);
-    if (s.announced && s.username) {
-      this.broadcast(
-        JSON.stringify({ type: "leave", username: s.username }),
-        null
-      );
+    if (s.username) this.broadcast({ type: "leave", username: s.username }, s);
+  }
+
+  broadcast(payload, from, excludeWs) {
+    const text = JSON.stringify(payload);
+    for (const [ws, s] of this.joined()) {
+      if (ws === excludeWs || (from && !this.reach(from, s))) continue;
+      try {
+        ws.send(text);
+      } catch (e) {
+        shut(ws);
+        this.removeSession(ws);
+      }
     }
   }
 
-  broadcast(payload, excludeWs) {
-    const dead = [];
-    for (const [ws] of this.sessions) {
-      if (ws === excludeWs) continue;
-      try {
-        ws.send(payload);
-      } catch (e) {
-        dead.push(ws);
-      }
-    }
-    for (const ws of dead) {
-      try {
-        ws.close();
-      } catch (e) {}
-      this.removeSession(ws);
-    }
+  pushRole(ws, s) {
+    const role = this.roleOf(s);
+    const rank = this.rankOf(s);
+    reply(ws, { type: "role", role, rank });
+    this.broadcast({ type: "role_update", username: s.username, role, rank }, s);
+  }
+
+  removeMessage(id) {
+    if (!id) return;
+    this.messages = this.messages.filter((m) => m.id !== id);
+    this.broadcast({ type: "delete", id });
   }
 
   startPing() {
@@ -219,17 +286,14 @@ export class ChatRoom extends DurableObject {
         return;
       }
       const now = Date.now();
-      const stale = [];
-      for (const [ws, s] of this.sessions) {
-        if (now - s.lastSeen > STALE_MS) stale.push(ws);
+      for (const [ws, s] of [...this.sessions]) {
+        if (now - s.lastSeen > STALE_MS) {
+          shut(ws);
+          this.removeSession(ws);
+        } else {
+          reply(ws, { type: "ping", t: now });
+        }
       }
-      for (const ws of stale) {
-        try {
-          ws.close();
-        } catch (e) {}
-        this.removeSession(ws);
-      }
-      this.broadcast(JSON.stringify({ type: "ping", t: Date.now() }), null);
     }, PING_INTERVAL_MS);
   }
 
@@ -243,20 +307,28 @@ export class ChatRoom extends DurableObject {
     return session.rateCount <= RATE_LIMIT_PER_USER;
   }
 
+  allowed(ws, s, body) {
+    if (this.containsLink(body)) {
+      reply(ws, { error: "links_not_allowed" });
+      return false;
+    }
+    if (!this.checkRateLimit(s)) {
+      reply(ws, { error: "rate_limited" });
+      return false;
+    }
+    return true;
+  }
+
   findSessionsByTarget(targetName) {
     const target = String(targetName || "").toLowerCase().trim();
     if (!target) return [];
     const matches = [];
-    for (const [ws, s] of this.sessions.entries()) {
-      if (!s.username) continue;
+    for (const [ws, s] of this.joined()) {
       const uname = s.username.toLowerCase();
-      const dname = (s.displayName || "").toLowerCase();
-      const uid = s.userId ? String(s.userId) : "";
-      const isExact = uname === target || dname === target || uid === target;
+      const dname = s.displayName.toLowerCase();
+      const isExact = uname === target || dname === target || s.userId === target;
       const isPartial = uname.startsWith(target) || dname.startsWith(target);
-      if (isExact || isPartial) {
-        matches.push({ ws, session: s, exact: isExact });
-      }
+      if (isExact || isPartial) matches.push({ ws, session: s, exact: isExact });
     }
     matches.sort((a, b) => (b.exact ? 1 : 0) - (a.exact ? 1 : 0));
     return matches;
@@ -266,98 +338,74 @@ export class ChatRoom extends DurableObject {
     await this.ready;
     const url = new URL(request.url);
     const path = url.pathname;
-    const panelKey = (this.env && this.env.PANEL_KEY) || "";
+    const panelKey = this.env.PANEL_KEY || "";
     const keyOk = panelKey !== "" && url.searchParams.get("key") === panelKey;
+    const textHeaders = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" };
 
     if (path === "/reports") {
       if (!keyOk) return new Response("Not found", { status: 404 });
       const lines = ["Reports: " + this.reports.length, ""];
       for (const r of this.reports.slice().reverse()) {
         lines.push(
-          "[" +
-            new Date(r.at).toISOString() +
-            "] " +
-            r.reporter +
-            " -> " +
-            r.target +
-            " : " +
-            String(r.text).replace(/\s+/g, " ")
+          "[" + new Date(r.at).toISOString() + "] " + r.reporter + " -> " + r.target + " : " +
+            String(r.text).replace(/\s+/g, " ") + (r.link ? " | " + r.link : "")
         );
       }
-      return new Response(lines.join("\n"), {
-        status: 200,
-        headers: {
-          "content-type": "text/plain; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return new Response(lines.join("\n"), { status: 200, headers: textHeaders });
     }
 
     if (path === "/reset-bans" || path === "/clear-banned") {
       if (!keyOk) return new Response("Not found", { status: 404 });
       const count = this.bannedUsers.size;
       this.bannedUsers.clear();
+      this.until = {};
       await this.saveBanned();
-      return new Response("Bans reset: " + count, {
-        status: 200,
-        headers: {
-          "content-type": "text/plain; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return new Response("Bans reset: " + count, { status: 200, headers: textHeaders });
     }
 
     if (request.headers.get("Upgrade") === "websocket") {
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-      this.handleSession(server, ip);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.handleSession(server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
     return new Response(
       JSON.stringify({
         status: "active",
-        online: this.sessions.size,
+        online: this.joined().length,
         cachedMessages: this.messages.length,
         banned: this.bannedUsers.size,
-        users: Array.from(this.sessions.values())
-          .filter((s) => s.username)
-          .map((s) => s.username),
+        users: this.joined().map(([, s]) => s.username),
         time: new Date().toISOString(),
       }),
-      {
-        status: 200,
-        headers: { "content-type": "application/json; charset=utf-8" },
-      }
+      { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }
     );
   }
 
-  handleSession(webSocket, ip) {
-    webSocket.accept();
-
+  handleSession(ws) {
+    ws.accept();
     const session = {
       username: null,
-      displayName: null,
-      userId: null,
-      ip,
+      displayName: "",
+      userId: "",
       isOwner: false,
+      rank: 0,
+      scope: "global",
+      room: "",
+      keyHash: "",
+      avatar: "",
       rateCount: 0,
       rateReset: Date.now(),
-      authDeadline: Date.now() + AUTH_TIMEOUT_MS,
-      announced: false,
       lastSeen: Date.now(),
+      queue: Promise.resolve(),
+      dead: false,
     };
-
-    this.sessions.set(webSocket, session);
+    this.sessions.set(ws, session);
     this.startPing();
 
-    reply(webSocket, { type: "history", messages: this.messages });
-
-    webSocket.addEventListener("message", async (event) => {
-      await this.ready;
+    ws.addEventListener("message", (event) => {
       session.lastSeen = Date.now();
-
+      if (typeof event.data !== "string" || event.data.length > MAX_PACKET_LEN) return;
       let data;
       try {
         data = JSON.parse(event.data);
@@ -365,680 +413,402 @@ export class ChatRoom extends DurableObject {
         return;
       }
       if (!data || typeof data !== "object") return;
+      session.queue = session.queue
+        .then(async () => {
+          if (session.dead) return;
+          await this.ready;
+          await this.prune();
+          await this.handle(ws, session, data);
+        })
+        .catch(() => {});
+    });
 
-      if (data.type === "auth") {
-        const token = this.normalizeToken(this.getOwnerToken());
-        if (
-          token &&
-          typeof data.token === "string" &&
-          this.normalizeToken(data.token) === token
-        ) {
-          session.isOwner = true;
-          session.username = this.getOwnerUsername();
-          reply(webSocket, { type: "auth_ok" });
-          reply(webSocket, { type: "role", role: "owner" });
-        } else {
-          session.isOwner = false;
-          reply(webSocket, { type: "auth_fail" });
-        }
+    ws.addEventListener("close", () => this.removeSession(ws));
+    ws.addEventListener("error", () => this.removeSession(ws));
+  }
+
+  async join(ws, s, data) {
+    const name = String(data.username);
+    const say = (message) => reply(ws, { type: "system", message });
+    if (!NAME_RULE.test(name)) return;
+    const lower = name.toLowerCase();
+    if (this.isOwnerToken(data.token)) s.isOwner = true;
+    if (lower === this.ownerLower() && !s.isOwner) return say("اسم المالك محجوز. اختر اسمًا آخر.");
+
+    const admin = this.ranks[lower];
+    if (admin && !s.isOwner) {
+      const given = typeof data.adminToken === "string" ? data.adminToken.trim() : "";
+      if (!given || (await sha256(adminTransform(given, admin.rank))) !== admin.hash) {
+        return say("هذا الاسم لأدمن ولا يمكن الدخول به بدون ملف الأدمن الصحيح.");
+      }
+      s.rank = admin.rank;
+    }
+
+    if (this.bannedUsers.has(lower) && !s.isOwner) {
+      s.dead = true;
+      this.sessions.delete(ws);
+      setTimeout(() => {
+        reply(ws, { error: "banned" });
+        shut(ws);
+      }, BAN_DELAY_MS);
+      return;
+    }
+
+    const keyHash = data.key ? await sha256(String(data.key)) : "";
+    const room = data.room ? await sha256(String(data.room)) : "";
+    const profile = (await this.ctx.storage.get("p:" + lower)) || {};
+    if (!this.sessions.has(ws)) return;
+
+    Object.assign(s, {
+      username: name,
+      displayName: String(data.displayName || "").slice(0, MAX_NAME_LEN),
+      userId: String(data.userId || "").slice(0, MAX_NAME_LEN),
+      scope: data.scope === "server" ? "server" : "global",
+      room,
+      keyHash,
+      avatar: profile.avatar || "",
+    });
+
+    const users = [];
+    const roles = {};
+    const ranks = {};
+    const avatars = {};
+    for (const [, x] of this.joined()) {
+      if (!this.reach(s, x)) continue;
+      const key = x.username.toLowerCase();
+      users.push(x.username);
+      if (this.rankOf(x) > 0) {
+        roles[key] = this.roleOf(x);
+        ranks[key] = this.rankOf(x);
+      }
+      if (x.avatar) avatars[key] = x.avatar;
+    }
+
+    const history = this.messages.filter((m) => this.reach(m, s)).map(({ scope, room, ...m }) => m);
+    reply(ws, { type: "history", messages: history });
+    reply(ws, { type: "presence", users, roles, ranks, avatars });
+    reply(ws, { type: "role", role: this.roleOf(s), rank: this.rankOf(s) });
+    this.broadcast(
+      { type: "join", username: name, role: this.roleOf(s), rank: this.rankOf(s), avatar: s.avatar },
+      s,
+      ws
+    );
+  }
+
+  async handle(ws, s, data) {
+    const say = (message) => reply(ws, { type: "system", message });
+
+    if (data.type === "auth") {
+      s.isOwner = this.isOwnerToken(data.token);
+      reply(ws, { type: s.isOwner ? "auth_ok" : "auth_fail" });
+      if (s.isOwner) reply(ws, { type: "role", role: "owner", rank: 4 });
+      return;
+    }
+
+    if (!s.username) {
+      if (typeof data.username === "string" && data.username) await this.join(ws, s, data);
+      else if (data.message) reply(ws, { error: "no_username" });
+      if (!s.username) return;
+    }
+
+    if (data.type === "hello" || data.type === "pong") return;
+
+    const muted = !s.isOwner && this.gmuted.has(s.username.toLowerCase());
+
+    if (data.type === "typing") {
+      if (!muted) this.broadcast({ type: "typing", username: s.username, typing: !!data.typing }, s, ws);
+      return;
+    }
+    if (data.type === "seen") {
+      this.broadcast({ type: "seen", messageId: String(data.messageId || "").slice(0, 40), username: s.username }, s, ws);
+      return;
+    }
+    if (data.type === "whisper") return this.whisper(ws, s, data, muted);
+    if (data.type === "report") return this.report(ws, s, data);
+    if (data.type === "profile_get") return this.sendProfile(ws, data.target);
+    if (data.type === "profile_set") return this.setProfile(ws, s, data, muted);
+
+    if (data.type === "delete" || data.type === "ban" || data.type === "unban") {
+      if (!s.isOwner) return reply(ws, { error: "not_allowed" });
+      if (data.type === "delete") {
+        this.removeMessage(String(data.messageId || ""));
+        await this.record({ action: "حذف رسالة", target: String(data.target || ""), by: s.username, source: "السكربت" });
         return;
       }
+      const target = String(data.target || "").toLowerCase().trim();
+      if (!target || target === this.ownerLower()) return;
+      const banning = data.type === "ban";
+      if (banning) this.bannedUsers.add(target);
+      else this.bannedUsers.delete(target);
+      delete this.until[target];
+      await this.saveBanned();
+      await this.record({ action: banning ? "حظر دائم" : "فك الحظر", target, by: s.username, source: "السكربت", message: this.lastMessage(target) });
+      return say((banning ? "تم حظر " : "تم فك الحظر عن ") + target);
+    }
 
-      if (typeof data.username === "string" && data.username.length > 0) {
-        const uname = data.username.slice(0, MAX_USERNAME_LEN);
-        const lower = uname.toLowerCase();
+    const text = String(data.message || "").slice(0, MAX_MESSAGE_LEN);
+    if (text.startsWith("/") && COMMANDS.includes(text.trim().split(/\s+/)[0].slice(1).toLowerCase())) {
+      return this.command(ws, s, text);
+    }
+    return this.chat(ws, s, text, data.media, muted);
+  }
 
-        if (typeof data.displayName === "string" && data.displayName.length > 0) {
-          session.displayName = data.displayName.slice(0, MAX_USERNAME_LEN);
-        }
-        if (typeof data.userId === "number" || typeof data.userId === "string") {
-          session.userId = String(data.userId);
-        }
+  async chat(ws, s, text, rawMedia, muted) {
+    const media = this.cleanMedia(rawMedia);
+    if (rawMedia && !media) {
+      return reply(ws, { type: "system", message: "الملف غير مقبول: صورة png/jpg أو صوت mp3/ogg/wav من catbox.moe أو ID روبلوكس." });
+    }
+    if ((!text && !media) || !this.allowed(ws, s, text)) return;
+    const msg = {
+      id: newId(),
+      username: s.username,
+      message: text,
+      role: this.roleOf(s),
+      rank: this.rankOf(s),
+      avatar: s.avatar,
+      media,
+      created_at: Date.now(),
+    };
+    const out = { type: "message", ...msg };
+    if (muted) return reply(ws, out);
+    this.messages.push({ ...msg, scope: s.scope, room: s.room });
+    if (this.messages.length > HISTORY_LIMIT) this.messages.shift();
+    this.broadcast(out, s);
+    await this.persist(msg);
+  }
 
-        if (this.bannedUsers.has(lower) && !session.isOwner) {
-          reply(webSocket, { error: "banned" });
-          try {
-            webSocket.close();
-          } catch (e) {}
-          return;
-        }
+  async whisper(ws, s, data, muted) {
+    const body = String(data.message || "").slice(0, MAX_MESSAGE_LEN);
+    const target = String(data.target || "").toLowerCase().trim();
+    const media = this.cleanMedia(data.media);
+    if ((!body && !media) || !target) return;
+    if (target === s.username.toLowerCase() && !s.isOwner) return;
+    if (!this.allowed(ws, s, body)) return;
+    const targets = this.online(target).filter(([, x]) => this.reach(s, x));
+    if (!targets.length) return reply(ws, { type: "system", message: "اللاعب غير متصل حاليًا." });
+    const payload = {
+      type: "whisper",
+      id: newId(),
+      from: s.username,
+      to: targets[0][1].username,
+      message: body,
+      media,
+      created_at: Date.now(),
+    };
+    if (!muted) for (const [t] of targets) if (t !== ws) reply(t, payload);
+    reply(ws, payload);
+  }
 
-        if (uname === this.getOwnerUsername() && !session.isOwner) {
-          reply(webSocket, {
-            type: "system",
-            message: "اسم المالك محجوز. اختر اسمًا آخر.",
-          });
-          return;
-        }
-
-        session.username = uname;
-
-        if (!session.announced) {
-          session.announced = true;
-          const users = [];
-          const roles = {};
-          for (const [, s] of this.sessions.entries()) {
-            if (s.username) {
-              users.push(s.username);
-              const r = this.roleOfSession(s);
-              if (r !== "member") roles[s.username.toLowerCase()] = r;
-            }
-          }
-          reply(webSocket, { type: "presence", users, roles });
-          reply(webSocket, { type: "role", role: this.roleOfSession(session) });
-          this.broadcast(
-            JSON.stringify({
-              type: "join",
-              username: uname,
-              role: this.roleOfSession(session),
-            }),
-            webSocket
-          );
-        }
+  async report(ws, s, data) {
+    const say = (message) => reply(ws, { type: "system", message });
+    if (!this.checkRateLimit(s)) return reply(ws, { error: "rate_limited" });
+    const kind = REPORT_KINDS.includes(data.kind) ? data.kind : "text";
+    const messageId = String(data.messageId || "").slice(0, 40);
+    const found = messageId ? this.messages.find((m) => m.id === messageId) : null;
+    const target = String(found?.username || data.target || "").slice(0, MAX_NAME_LEN);
+    const lower = target.toLowerCase();
+    let text = String(found?.message || data.text || "").slice(0, MAX_MESSAGE_LEN);
+    let link = found?.media?.src || this.cleanSrc(data.link, kind === "audio" ? "audio" : "image");
+    if (kind === "avatar" || kind === "bio") {
+      const profile = (await this.ctx.storage.get("p:" + lower)) || {};
+      text = profile.bio || "";
+      link = profile.avatar || "";
+    }
+    if (!target || (!text && !link)) return;
+    if (lower === this.ownerLower()) return say("لا يمكن الإبلاغ عن هذا المستخدم.");
+    if (messageId && this.reports.some((r) => r.messageId === messageId && r.reporter === s.username)) {
+      return say("بلغت عن هذه الرسالة من قبل.");
+    }
+    this.reports.push({ id: crypto.randomUUID(), at: Date.now(), reporter: s.username, target, kind, text, link, messageId });
+    if (this.reports.length > MAX_REPORTS) this.reports.shift();
+    await this.saveReports();
+    await this.record({ action: "بلاغ", target, by: s.username, source: "السكربت", message: text, link });
+    say("تم إرسال البلاغ.");
+    if (found?.media) {
+      const reporters = new Set(this.reports.filter((r) => r.messageId === messageId).map((r) => r.reporter));
+      if (reporters.size >= HIDE_AFTER_REPORTS) {
+        this.removeMessage(messageId);
+        await this.record({ action: "إخفاء تلقائي", target, by: "النظام", source: "السكربت", link });
       }
+    }
+  }
 
-      if (data.type === "typing") {
-        if (!session.username) return;
-        if (!session.isOwner && this.gmuted.has(session.username.toLowerCase())) return;
-        this.broadcast(
-          JSON.stringify({
-            type: "typing",
-            username: session.username,
-            typing: !!data.typing,
-          }),
-          webSocket
-        );
-        return;
-      }
+  async sendProfile(ws, name) {
+    const who = String(name || "");
+    if (!NAME_RULE.test(who)) return;
+    const lower = who.toLowerCase();
+    const profile = (await this.ctx.storage.get("p:" + lower)) || {};
+    const found = this.online(who)[0];
+    const rank = lower === this.ownerLower() ? 4 : found ? this.rankOf(found[1]) : this.ranks[lower]?.rank || 0;
+    reply(ws, { type: "profile", username: who, avatar: profile.avatar || "", bio: profile.bio || "", rank, open: true });
+  }
 
-      if (data.type === "seen") {
-        if (!session.username) return;
-        this.broadcast(
-          JSON.stringify({
-            type: "seen",
-            messageId: String(data.messageId || ""),
-            username: session.username,
-          }),
-          webSocket
-        );
-        return;
-      }
+  async setProfile(ws, s, data, muted) {
+    const say = (message) => reply(ws, { type: "system", message });
+    if (muted) return say("أنت مكتوم ولا يمكنك تعديل ملفك.");
+    if (!this.checkRateLimit(s)) return reply(ws, { error: "rate_limited" });
+    const lower = s.username.toLowerCase();
+    const old = (await this.ctx.storage.get("p:" + lower)) || {};
+    if (old.owner && old.owner !== s.keyHash && !s.isOwner) return say("هذا الملف الشخصي مربوط بجهاز آخر.");
+    const avatar = data.avatar ? this.cleanSrc(data.avatar, "image") : "";
+    if (data.avatar && !avatar) return say("رابط الصورة غير مقبول.");
+    const bio = String(data.bio || "").slice(0, MAX_BIO_LEN);
+    if (this.containsLink(bio)) return reply(ws, { error: "links_not_allowed" });
+    await this.saveKey("p:" + lower, { avatar, bio, owner: s.keyHash });
+    s.avatar = avatar;
+    this.broadcast({ type: "profile", username: s.username, avatar, bio }, s);
+    say("تم حفظ ملفك.");
+  }
 
-      if (data.type === "pong") return;
-      if (data.type === "hello") return;
+  async clearProfile(name) {
+    await this.ctx.storage.delete("p:" + name.toLowerCase());
+    for (const [, s] of this.online(name)) s.avatar = "";
+    this.broadcast({ type: "profile", username: name, avatar: "", bio: "" });
+  }
 
-      if (data.type === "whisper") {
-        if (!session.username) {
-          reply(webSocket, { error: "no_username" });
-          return;
+  async command(ws, s, text) {
+    const [head, name = "", ...rest] = text.trim().split(/\s+/);
+    const cmd = head.slice(1).toLowerCase();
+    const say = (message) => reply(ws, { type: "system", message });
+    const rank = this.rankOf(s);
+
+    if (cmd === "help") {
+      return say(
+        rank === 4
+          ? "الأوامر: /kick /ban /unban /kickall /list /makeadmin الاسم 1-3 /demote /gmute /gunmute"
+          : rank > 0
+          ? "الأمر المتاح: /kick"
+          : "ما عندكش صلاحيات إدارية."
+      );
+    }
+    if (rank < 4 && !(rank > 0 && cmd === "kick")) return reply(ws, { error: "not_allowed" });
+
+    const log = (action, target, reason = "") =>
+      this.record({ action, target, by: s.username, source: "السكربت", reason, message: this.lastMessage(target) });
+
+    if (cmd === "list" || cmd === "users") {
+      const list = this.joined().map(([, x]) => {
+        let entry = x.username;
+        if (x.displayName && x.displayName !== x.username) entry += " [" + x.displayName + "]";
+        if (x.userId) entry += " #" + x.userId;
+        if (this.roleOf(x) === "admin") entry += " (ادمن رتبة " + x.rank + ")";
+        return entry;
+      });
+      return say(list.length ? "المتصلون (" + list.length + "): " + list.join(" | ") : "مافيش حد متصل حاليًا.");
+    }
+
+    if (cmd === "kickall") {
+      const reason = [name, ...rest].join(" ").trim() || KICK_MESSAGE;
+      const others = this.joined().filter(([t]) => t !== ws);
+      this.kickList(others, reason, "kick");
+      await log("طرد الجميع", "الجميع", reason);
+      return say("تم إرسال أمر الطرد لـ " + others.length + " لاعب.");
+    }
+
+    if (!name) {
+      return say("الصيغة: /kick أو /ban أو /unban أو /gmute أو /gunmute أو /demote ثم الاسم ، /makeadmin الاسم 1-3");
+    }
+
+    const lower = name.toLowerCase();
+    const reason = rest.join(" ");
+
+    if (cmd === "unban") {
+      this.bannedUsers.delete(lower);
+      delete this.until[lower];
+      await this.saveBanned();
+      await log("فك الحظر", name);
+      return say("تم فك الحظر عن " + name);
+    }
+
+    if (cmd === "kick" || cmd === "ban") {
+      const isBan = cmd === "ban";
+      const finalReason = reason || KICK_MESSAGE;
+      const found = this.findSessionsByTarget(name);
+      const matches = found.filter((m) => this.canAct(s, m.session));
+      if (found.length > 0 && matches.length === 0) return reply(ws, { error: "not_allowed" });
+
+      if (isBan) {
+        const names = matches.length
+          ? matches.filter((m) => !m.session.isOwner).map((m) => m.session.username.toLowerCase())
+          : lower !== this.ownerLower() ? [lower] : [];
+        for (const n of names) {
+          this.bannedUsers.add(n);
+          delete this.until[n];
         }
-
-        const body = String(data.message || "").slice(0, MAX_MESSAGE_LEN);
-        const targetLower = String(data.target || "").toLowerCase().trim();
-        if (!body || !targetLower) return;
-
-        if (targetLower === session.username.toLowerCase() && !session.isOwner) return;
-
-        if (this.containsLink(body)) {
-          reply(webSocket, { error: "links_not_allowed" });
-          return;
-        }
-
-        if (!this.checkRateLimit(session)) {
-          reply(webSocket, { error: "rate_limited" });
-          return;
-        }
-
-        const targets = [];
-        for (const [ws, s] of this.sessions.entries()) {
-          if (s.username && s.username.toLowerCase() === targetLower) {
-            targets.push({ ws, name: s.username });
-          }
-        }
-
-        if (targets.length === 0) {
-          reply(webSocket, { type: "system", message: "اللاعب غير متصل حاليًا." });
-          return;
-        }
-
-        const payload = JSON.stringify({
-          type: "whisper",
-          id: Date.now().toString(36) + Math.random().toString(36).slice(2, 10),
-          from: session.username,
-          to: targets[0].name,
-          message: body,
-          created_at: Date.now(),
-        });
-
-        const silenced =
-          !session.isOwner && this.gmuted.has(session.username.toLowerCase());
-        let selfIncluded = false;
-        for (const t of targets) {
-          if (t.ws === webSocket) selfIncluded = true;
-          if (!silenced) {
-            try {
-              t.ws.send(payload);
-            } catch (e) {}
-          }
-        }
-        if (!selfIncluded || silenced) {
-          try {
-            webSocket.send(payload);
-          } catch (e) {}
-        }
-        return;
-      }
-
-      if (data.type === "report") {
-        if (!session.username) {
-          reply(webSocket, { error: "no_username" });
-          return;
-        }
-        const target = String(data.target || "").slice(0, MAX_USERNAME_LEN);
-        const text = String(data.text || "").slice(0, MAX_MESSAGE_LEN);
-        if (!target || !text) return;
-        if (target.toLowerCase() === this.ownerLower()) {
-          reply(webSocket, {
-            type: "system",
-            message: "لا يمكن الإبلاغ عن هذا المستخدم.",
-          });
-          return;
-        }
-        if (!this.checkRateLimit(session)) {
-          reply(webSocket, { error: "rate_limited" });
-          return;
-        }
-        this.reports.push({
-          at: Date.now(),
-          reporter: session.username,
-          target,
-          text,
-        });
-        if (this.reports.length > MAX_REPORTS) this.reports.shift();
-        await this.saveReports();
-        reply(webSocket, { type: "system", message: "تم إرسال البلاغ." });
-        return;
-      }
-
-      if (data.type === "unban") {
-        if (!session.isOwner) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-        const target = String(data.target || "").toLowerCase().trim();
-        if (!target) return;
-        this.bannedUsers.delete(target);
         await this.saveBanned();
-        reply(webSocket, { type: "system", message: "تم فك الحظر عن " + target });
-        return;
       }
 
-      if (data.type === "ban") {
-        if (!session.isOwner) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-        const target = String(data.target || "").toLowerCase().trim();
-        if (!target || target === this.ownerLower()) return;
-        this.bannedUsers.add(target);
-        await this.saveBanned();
-        reply(webSocket, { type: "system", message: "تم حظر " + target });
-        return;
-      }
-
-      const rawMessage = String(data.message || "").slice(0, MAX_MESSAGE_LEN);
-      const lowerMsg = rawMessage.toLowerCase();
-
-      const isKick = lowerMsg.startsWith("/kick");
-      const isBan = lowerMsg.startsWith("/ban") && !lowerMsg.startsWith("/banned");
-      const isUnban = lowerMsg.startsWith("/unban");
-      const isList = lowerMsg.startsWith("/list") || lowerMsg.startsWith("/users");
-      const isKickAll = lowerMsg.startsWith("/kickall");
-      const isMakeAdmin = lowerMsg.startsWith("/makeadmin");
-      const isDemote = lowerMsg.startsWith("/demote");
-      const isGMute = lowerMsg.startsWith("/gmute");
-      const isGUnmute = lowerMsg.startsWith("/gunmute");
-
-      if (isMakeAdmin || isDemote || isGMute || isGUnmute) {
-        if (!session.isOwner) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-        const cmdLen = isMakeAdmin ? 10 : isDemote ? 7 : isGMute ? 6 : 8;
-        const targetName = rawMessage
-          .slice(cmdLen)
-          .trim()
-          .split(/\s+/)
-          .filter(Boolean)[0];
-        if (!targetName) {
-          reply(webSocket, {
-            type: "system",
-            message: "الصيغة: /makeadmin أو /demote أو /gmute أو /gunmute <الاسم>",
-          });
-          return;
-        }
-        const exact = this.findExact(targetName);
-        const shownName = exact ? exact.username : targetName;
-        const t = shownName.toLowerCase();
-        if (t === this.ownerLower() || (exact && exact.isOwner)) {
-          reply(webSocket, {
-            type: "system",
-            message: "لا يمكن تطبيق هذا الأمر على المالك.",
-          });
-          return;
-        }
-        if (isMakeAdmin) {
-          this.admins.add(t);
-          await this.saveAdmins();
-          this.pushRole(t, shownName);
-          reply(webSocket, { type: "system", message: "تم تعيين " + shownName + " مشرفًا." });
-        } else if (isDemote) {
-          this.admins.delete(t);
-          await this.saveAdmins();
-          this.pushRole(t, shownName);
-          reply(webSocket, { type: "system", message: "تمت إزالة " + shownName + " من الإشراف." });
-        } else if (isGMute) {
-          this.gmuted.add(t);
-          await this.saveGmuted();
-          reply(webSocket, { type: "system", message: "تم كتم " + shownName + " للجميع." });
-        } else {
-          this.gmuted.delete(t);
-          await this.saveGmuted();
-          reply(webSocket, { type: "system", message: "تم إلغاء الكتم العام عن " + shownName + "." });
-        }
-        return;
-      }
-
-      if (isList) {
-        if (!session.isOwner) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-        const list = [];
-        for (const [, s] of this.sessions.entries()) {
-          if (s.username) {
-            let entry = s.username;
-            if (s.displayName && s.displayName !== s.username)
-              entry += " [" + s.displayName + "]";
-            if (s.userId) entry += " #" + s.userId;
-            const r = this.roleOfSession(s);
-            if (r === "admin") entry += " (مشرف)";
-            list.push(entry);
-          }
-        }
-        reply(webSocket, {
-          type: "system",
-          message:
-            list.length > 0
-              ? "المتصلون (" + list.length + "): " + list.join(" | ")
-              : "مافيش حد متصل حاليًا.",
-        });
-        return;
-      }
-
-      if (isKickAll) {
-        if (!session.isOwner) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-        const reason = rawMessage.slice(8).trim() || KICK_MESSAGE;
-        let count = 0;
-        for (const [ws, s] of this.sessions.entries()) {
-          if (ws === webSocket) continue;
-          if (!s.username) continue;
-          try {
-            ws.send(
-              JSON.stringify({
-                error: "kicked",
-                target: s.username,
-                reason: reason,
-                style: "kick",
-              })
-            );
-            count++;
-          } catch (e) {}
-        }
-        reply(webSocket, {
-          type: "system",
-          message: "تم إرسال أمر الطرد لـ " + count + " لاعب.",
-        });
-        return;
-      }
-
-      if (isKick || isBan || isUnban) {
-        const actorRole = this.roleOfSession(session);
-        if (actorRole === "member" || (actorRole === "admin" && !isKick)) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-
-        const cmdLen = isKick ? 5 : isBan ? 4 : 6;
-        const rest = rawMessage.slice(cmdLen).trim();
-        const parts = rest.split(/\s+/).filter(Boolean);
-        const targetName = parts[0];
-        const reasonText = parts.slice(1).join(" ");
-
-        if (!targetName) {
-          reply(webSocket, {
-            type: "system",
-            message:
-              "الصيغة: /kick أو /ban أو /unban <الاسم> <السبب اختياري>\n/list لعرض المتصلين",
-          });
-          return;
-        }
-
-        const targetLower = targetName.toLowerCase();
-
-        if (isUnban) {
-          this.bannedUsers.delete(targetLower);
-          await this.saveBanned();
-          reply(webSocket, { type: "system", message: "تم فك الحظر عن " + targetName });
-          return;
-        }
-
-        const finalReason = reasonText || KICK_MESSAGE;
-        const found = this.findSessionsByTarget(targetName);
-        const matches = found.filter((m) =>
-          this.canAct(session, actorRole, m.session)
+      if (matches.length === 0) {
+        if (isBan) await log("حظر دائم", name, finalReason);
+        return say(
+          isBan
+            ? "تم حظر " + name + " (غير متصل حاليًا)."
+            : "اللاعب " + name + " غير متصل حاليًا. استخدم /list لعرض المتصلين."
         );
-
-        if (found.length > 0 && matches.length === 0) {
-          reply(webSocket, { error: "not_allowed" });
-          return;
-        }
-
-        if (isBan) {
-          if (matches.length > 0) {
-            for (const m of matches) {
-              if (!m.session.isOwner) {
-                this.bannedUsers.add(m.session.username.toLowerCase());
-              }
-            }
-          } else if (targetLower !== this.ownerLower()) {
-            this.bannedUsers.add(targetLower);
-          }
-          await this.saveBanned();
-        }
-
-        if (matches.length === 0) {
-          reply(webSocket, {
-            type: "system",
-            message: isBan
-              ? "تم حظر " + targetName + " (غير متصل حاليًا)."
-              : "اللاعب " + targetName + " غير متصل حاليًا. استخدم /list لعرض المتصلين.",
-          });
-          return;
-        }
-
-        const style = actorRole === "owner" ? (isBan ? "ban" : "kick") : "plain";
-
-        for (const m of matches) {
-          reply(m.ws, {
-            error: "kicked",
-            target: m.session.username,
-            reason: finalReason,
-            style,
-          });
-          if (isBan && !m.session.isOwner) {
-            try {
-              m.ws.close();
-            } catch (e) {}
-          }
-        }
-
-        const names = matches.map((m) => m.session.username).join(", ");
-        reply(webSocket, {
-          type: "system",
-          message:
-            (isBan ? "تم حظر: " : "تم طرد: ") +
-            names +
-            (reasonText ? " — السبب: " + reasonText : ""),
-        });
-        return;
       }
 
-      if (lowerMsg.startsWith("/help")) {
-        const role = this.roleOfSession(session);
-        reply(webSocket, {
-          type: "system",
-          message:
-            role === "owner"
-              ? "الأوامر: /kick /ban /unban /kickall /list /makeadmin /demote /gmute /gunmute"
-              : role === "admin"
-              ? "الأمر المتاح: /kick"
-              : "ما عندكش صلاحيات إدارية.",
-        });
-        return;
+      const style = rank === 4 ? (isBan ? "ban" : "kick") : "plain";
+      for (const m of matches) {
+        await log(isBan ? "حظر دائم" : "طرد", m.session.username, finalReason);
+        reply(m.ws, { error: "kicked", target: m.session.username, reason: finalReason, style });
+        if (isBan && !m.session.isOwner) shut(m.ws);
       }
+      const names = matches.map((m) => m.session.username).join(", ");
+      return say((isBan ? "تم حظر: " : "تم طرد: ") + names + (reason ? " — السبب: " + reason : ""));
+    }
 
-      if (!session.username) {
-        reply(webSocket, { error: "no_username" });
-        return;
+    if (lower === this.ownerLower()) return say("لا يمكن تطبيق هذا الأمر على المالك.");
+
+    if (cmd === "gmute") {
+      this.gmuted.add(lower);
+      delete this.muteUntil[lower];
+      await this.saveMuted();
+      await log("كتم دائم", name, reason);
+      return say("تم كتم " + name + " للجميع.");
+    }
+
+    if (cmd === "gunmute") {
+      this.gmuted.delete(lower);
+      delete this.muteUntil[lower];
+      await this.saveMuted();
+      await log("فك الكتم", name);
+      return say("تم إلغاء الكتم العام عن " + name + ".");
+    }
+
+    if (cmd === "demote") {
+      delete this.ranks[lower];
+      await this.saveKey("ranks", this.ranks);
+      for (const [t, x] of this.online(name)) {
+        x.rank = 0;
+        this.pushRole(t, x);
       }
+      await log("إزالة أدمن", name);
+      return say("تمت إزالة " + name + " من الأدمنية.");
+    }
 
-      if (this.containsLink(rawMessage)) {
-        reply(webSocket, { error: "links_not_allowed" });
-        return;
-      }
-
-      if (!this.checkRateLimit(session)) {
-        reply(webSocket, { error: "rate_limited" });
-        return;
-      }
-
-      const msg = {
-        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 10),
-        username: session.username,
-        message: rawMessage,
-        role: this.roleOfSession(session),
-        created_at: Date.now(),
-      };
-
-      if (!session.isOwner && this.gmuted.has(session.username.toLowerCase())) {
-        reply(webSocket, { type: "message", ...msg });
-        return;
-      }
-
-      this.messages.push(msg);
-      if (this.messages.length > HISTORY_LIMIT) this.messages.shift();
-
-      this.broadcast(JSON.stringify({ type: "message", ...msg }), null);
-    });
-
-    webSocket.addEventListener("close", () => {
-      this.removeSession(webSocket);
-    });
-
-    webSocket.addEventListener("error", () => {
-      this.removeSession(webSocket);
-    });
+    const level = Number(cmd.slice("makeadmin".length) || rest[0] || 1);
+    if (![1, 2, 3].includes(level)) return say("الرتبة لازم 1 أو 2 أو 3.");
+    const found = this.online(name);
+    if (found.length !== 1) {
+      return say(found.length ? "أكثر من شخص متصل بنفس الاسم، ما تم التعيين." : "لازم الشخص يكون متصل حتى يستلم ملف الأدمن.");
+    }
+    const [target, ts] = found[0];
+    const token = randomToken();
+    this.ranks[lower] = { rank: level, hash: await sha256(adminTransform(token, level)) };
+    await this.saveKey("ranks", this.ranks);
+    ts.rank = level;
+    reply(target, { type: "admin_token", token, rank: level });
+    this.pushRole(target, ts);
+    await log("تعيين أدمن رتبة " + level, ts.username);
+    return say("تم تعيين " + ts.username + " أدمن رتبة " + level + ".");
   }
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-
-    if (url.pathname === "/script" || url.pathname === "/chat.lua") {
-      return serveScript();
-    }
-
+    if (url.pathname === "/script" || url.pathname === "/chat.lua") return serveScript();
     const id = env.CHAT_ROOM.idFromName("global-room");
-    const stub = env.CHAT_ROOM.get(id);
-    return stub.fetch(request);
+    return env.CHAT_ROOM.get(id).fetch(request);
   },
-};
-
-const PANEL_PASS = "MLT15.9VersonASRT23.7719.34Galaxy";
-const PAGE = 20;
-const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
-const msgKey = (n) => "m:" + String(n).padStart(10, "0");
-const original = {
-  fetch: ChatRoom.prototype.fetch,
-  handleSession: ChatRoom.prototype.handleSession,
-  broadcast: ChatRoom.prototype.broadcast,
-};
-
-function loadExtra(room) {
-  room.extra ||= (async () => {
-    await room.ready;
-    room.panels = new Set();
-    room.seq = (await room.ctx.storage.get("seq")) || 0;
-    room.until = (await room.ctx.storage.get("until")) || {};
-  })();
-  return room.extra;
-}
-
-function banMs(raw) {
-  const v = String(raw || "").trim().toLowerCase();
-  if (v === "inf") return 0;
-  const m = v.match(/^(\d+)\s*([smhdw])$/);
-  return m && Number(m[1]) > 0 ? Number(m[1]) * UNITS[m[2]] : null;
-}
-
-ChatRoom.prototype.prune = function () {
-  for (const [name, end] of Object.entries(this.until)) {
-    if (this.bannedUsers.has(name) && Date.now() < end) continue;
-    if (this.bannedUsers.delete(name)) this.saveBanned();
-    delete this.until[name];
-    this.saveKey("until", this.until);
-  }
-};
-
-ChatRoom.prototype.changed = function () {
-  for (const ws of this.panels || []) reply(ws, { type: "changed" });
-};
-
-ChatRoom.prototype.handleSession = function (socket, ip) {
-  let held = false;
-  const ws = {
-    accept: () => socket.accept(),
-    addEventListener: (type, fn) => socket.addEventListener(type, fn),
-    close: () => {
-      if (!held) socket.close();
-    },
-    send: (payload) => {
-      if (payload !== '{"error":"banned"}') return socket.send(payload);
-      if (held) return;
-      held = true;
-      setTimeout(() => {
-        try {
-          socket.send(payload);
-          socket.close();
-        } catch (e) {}
-      }, 8000);
-    },
-  };
-  socket.addEventListener("message", () => this.prune());
-  original.handleSession.call(this, ws, ip);
-};
-
-ChatRoom.prototype.broadcast = function (payload, excludeWs) {
-  original.broadcast.call(this, payload, excludeWs);
-  if (payload.startsWith('{"type":"message"')) {
-    this.seq += 1;
-    this.ctx.storage.put({ [msgKey(this.seq)]: JSON.parse(payload), seq: this.seq });
-    this.changed();
-  }
-};
-
-const saveReportsOriginal = ChatRoom.prototype.saveReports;
-ChatRoom.prototype.saveReports = async function () {
-  for (const r of this.reports) r.id ||= crypto.randomUUID();
-  await saveReportsOriginal.call(this);
-  this.changed();
-};
-
-ChatRoom.prototype.fetch = async function (request) {
-  await loadExtra(this);
-  const path = new URL(request.url).pathname;
-  const upgrade = request.headers.get("Upgrade") === "websocket";
-  if (upgrade && path === "/panel-ws") {
-    const [client, server] = Object.values(new WebSocketPair());
-    server.accept();
-    this.panelSession(server);
-    return new Response(null, { status: 101, webSocket: client });
-  }
-  return original.fetch.call(this, request);
-};
-
-ChatRoom.prototype.panelSession = function (ws) {
-  const gone = () => this.panels.delete(ws);
-  ws.addEventListener("close", gone);
-  ws.addEventListener("error", gone);
-  ws.addEventListener("message", async (event) => {
-    let d;
-    try {
-      d = JSON.parse(event.data);
-    } catch (e) {
-      return;
-    }
-    if (d.key !== (this.env.PANEL_PASSWORD || PANEL_PASS)) return reply(ws, { type: "denied" });
-    this.panels.add(ws);
-    this.prune();
-    for (const r of this.reports) r.id ||= crypto.randomUUID();
-    if (d.action === "punish") {
-      reply(ws, { type: "result", ...(await this.panelPunish(d)) });
-    } else if (d.action === "dismiss") {
-      this.reports = this.reports.filter((r) => r.id !== d.reportId);
-      await this.saveReports();
-      reply(ws, { type: "result", ok: true, msg: "تم إغلاق البلاغ" });
-    } else {
-      const pages = Math.max(1, Math.ceil(this.seq / PAGE));
-      const page = Math.min(pages, Math.max(1, Math.floor(Number(d.page)) || pages));
-      const found = await this.ctx.storage.list({ start: msgKey((page - 1) * PAGE + 1), end: msgKey(page * PAGE + 1) });
-      reply(ws, { type: "state", asked: d.page, page, pages, messages: [...found.values()], reports: [...this.reports].reverse() });
-    }
-  });
-};
-
-ChatRoom.prototype.panelPunish = async function ({ kind, target, reason, duration, reportId }) {
-  const name = String(target || "").trim();
-  const lower = name.toLowerCase();
-  const why = String(reason || "").trim().slice(0, 200) || KICK_MESSAGE;
-  const fail = (msg) => ({ ok: false, msg });
-  if (!name) return fail("حدّد رسالة أو اكتب اسم المستخدم");
-  if (lower === this.ownerLower() && ["kick", "ban", "mute"].includes(kind)) return fail("لا يمكن معاقبة المالك");
-  const online = [...this.sessions].filter(([, s]) => s.username && s.username.toLowerCase() === lower);
-  const kicked = (style) => {
-    for (const [ws, s] of online) reply(ws, { error: "kicked", target: s.username, reason: why, style });
-  };
-  let msg;
-  if (kind === "kick") {
-    if (!online.length) return fail(name + " غير متصل حاليًا");
-    kicked("kick");
-    msg = "تم طرد " + name;
-  } else if (kind === "ban") {
-    const ms = banMs(duration);
-    if (ms === null) return fail("مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf");
-    this.bannedUsers.add(lower);
-    if (ms) this.until[lower] = Date.now() + ms;
-    else delete this.until[lower];
-    await this.saveBanned();
-    await this.saveKey("until", this.until);
-    kicked("ban");
-    msg = "تم حظر " + name + (online.length ? "" : " (غير متصل الآن)");
-  } else if (kind === "unban") {
-    if (!this.bannedUsers.delete(lower)) return fail(name + " غير محظور");
-    delete this.until[lower];
-    await this.saveBanned();
-    await this.saveKey("until", this.until);
-    msg = "تم فك الحظر عن " + name;
-  } else if (kind === "mute") {
-    this.gmuted.add(lower);
-    await this.saveGmuted();
-    for (const [ws] of online) reply(ws, { type: "system", message: "تم كتمك، السبب: " + why });
-    msg = "تم كتم " + name;
-  } else if (kind === "unmute") {
-    if (!this.gmuted.delete(lower)) return fail(name + " غير مكتوم");
-    await this.saveGmuted();
-    msg = "تم فك الكتم عن " + name;
-  } else {
-    return fail("أمر غير معروف");
-  }
-  if (reportId && !kind.startsWith("un")) {
-    this.reports = this.reports.filter((r) => r.id !== reportId);
-    await this.saveReports();
-  }
-  return { ok: true, msg };
 };
