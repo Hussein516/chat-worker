@@ -1,9 +1,18 @@
-import base, { ChatRoom as BaseRoom } from "./index.js";
+import base, { ChatRoom as BaseRoom, KICK_MESSAGE, reply } from "./index.js";
 
 const USERS = {
   Joy: "ReplicatedStorage.RE127504827820",
   H: "111988512514109762737899JXWFKeBC",
   General: "PY-ATZK-PCKZ-IQY8-46JJASRT",
+};
+const ACTIONS = {
+  kick: "طرد",
+  ban: "حظر",
+  unban: "فك الحظر",
+  mute: "كتم",
+  unmute: "فك الكتم",
+  delete: "حذف رسالة",
+  clearprofile: "حذف صورة ونبذة",
 };
 const PAGE = 20;
 const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
@@ -17,34 +26,21 @@ function toMs(raw) {
 }
 
 export class ChatRoom extends BaseRoom {
-  loadLog() {
-    this.logReady ||= (async () => {
-      await this.ready;
-      this.lseq = (await this.ctx.storage.get("lseq")) || 0;
-      this.muteUntil = (await this.ctx.storage.get("muteUntil")) || {};
-    })();
-    return this.logReady;
+  async loadState() {
+    await super.loadState();
+    this.panels = new Set();
+    this.seq = (await this.ctx.storage.get("seq")) || 0;
+    this.lseq = (await this.ctx.storage.get("lseq")) || 0;
   }
 
-  async fetch(request) {
-    await this.loadLog();
-    return super.fetch(request);
+  changed() {
+    for (const ws of this.panels) reply(ws, { type: "changed" });
   }
 
-  prune() {
-    super.prune();
-    for (const [name, end] of Object.entries(this.muteUntil || {})) {
-      if (this.gmuted.has(name) && Date.now() < end) continue;
-      if (this.gmuted.delete(name)) this.saveGmuted();
-      delete this.muteUntil[name];
-      this.saveKey("muteUntil", this.muteUntil);
-    }
-  }
-
-  lastMessage(name) {
-    const lower = String(name).toLowerCase();
-    const found = [...this.messages].reverse().find((m) => m.username.toLowerCase() === lower);
-    return found ? found.message : "";
+  async persist(msg) {
+    this.seq += 1;
+    await this.ctx.storage.put({ [pad("m:", this.seq)]: msg, seq: this.seq });
+    this.changed();
   }
 
   async record(entry) {
@@ -54,91 +50,26 @@ export class ChatRoom extends BaseRoom {
   }
 
   async saveReports() {
-    const fresh = this.reports.filter((r) => !r.logged);
-    for (const r of fresh) r.logged = true;
     await super.saveReports();
-    for (const r of fresh) {
-      await this.record({ action: "بلاغ", target: r.target, by: r.reporter, source: "السكربت", message: r.text });
-    }
+    this.changed();
   }
 
-  handleSession(socket, ip) {
-    let replies = [];
-    const ws = {
-      accept: () => socket.accept(),
-      close: () => socket.close(),
-      send: (payload) => {
-        replies.push(payload);
-        if (replies.length > 50) replies.shift();
-        socket.send(payload);
-      },
-      addEventListener: (type, fn) => {
-        if (type !== "message" || fn.constructor.name !== "AsyncFunction") return socket.addEventListener(type, fn);
-        socket.addEventListener(type, async (event) => {
-          replies = [];
-          await fn(event);
-          await this.logScript(event.data, replies);
-        });
-      },
-    };
-    super.handleSession(ws, ip);
-  }
-
-  async logScript(raw, replies) {
-    let data;
-    try {
-      data = JSON.parse(raw);
-    } catch (e) {
-      return;
+  async fetch(request) {
+    await this.ready;
+    const upgrade = request.headers.get("Upgrade") === "websocket";
+    if (upgrade && new URL(request.url).pathname === "/panel-ws") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      this.panelSession(server);
+      return new Response(null, { status: 101, webSocket: client });
     }
-    let cmd = data && data.type;
-    let args = [data && data.target, data && data.reason];
-    if (cmd === "message" && String(data.message || "").startsWith("/")) {
-      const [head, ...rest] = data.message.trim().split(/\s+/);
-      cmd = head.slice(1).toLowerCase();
-      args = [rest[0], rest.slice(1).join(" ")];
-    }
-    const kinds = {
-      kick: ["طرد", "تم طرد"],
-      kickall: ["طرد الجميع", "تم إرسال أمر الطرد"],
-      ban: ["حظر دائم", "تم حظر"],
-      unban: ["فك الحظر", "تم فك الحظر"],
-      gmute: ["كتم دائم", "تم كتم"],
-      gunmute: ["فك الكتم", "تم إلغاء الكتم"],
-    };
-    if (!Object.hasOwn(kinds, cmd)) return;
-    const [action, success] = kinds[cmd];
-    const done = replies.some((p) => {
-      try {
-        const r = JSON.parse(p);
-        return r.type === "system" && r.message.startsWith(success);
-      } catch (e) {
-        return false;
-      }
-    });
-    if (!done) return;
-    const all = cmd === "kickall";
-    const target = all ? "الجميع" : String(args[0] || "");
-    const reason = all ? data.message.slice(8).trim() : String(args[1] || "");
-    await this.record({
-      action,
-      target,
-      by: data.username || this.getOwnerUsername(),
-      source: "السكربت",
-      reason,
-      message: all ? "" : this.lastMessage(target),
-    });
+    return super.fetch(request);
   }
 
   panelSession(ws) {
     const gone = () => this.panels.delete(ws);
     ws.addEventListener("close", gone);
     ws.addEventListener("error", gone);
-    const out = (data) => {
-      try {
-        ws.send(JSON.stringify(data));
-      } catch (e) {}
-    };
     ws.addEventListener("message", async (event) => {
       let d;
       try {
@@ -146,54 +77,30 @@ export class ChatRoom extends BaseRoom {
       } catch (e) {
         return;
       }
-      if (!Object.hasOwn(USERS, d.user) || USERS[d.user] !== d.key) return out({ type: "denied" });
+      await this.ready;
+      if (!d || !Object.hasOwn(USERS, d.user) || USERS[d.user] !== d.key) return reply(ws, { type: "denied" });
       this.panels.add(ws);
-      this.prune();
-      for (const r of this.reports) r.id ||= crypto.randomUUID();
+      await this.prune();
       if (d.action === "punish") {
-        const timed = d.kind === "ban" || d.kind === "mute";
-        const ms = timed ? toMs(d.duration) : 0;
-        if (ms === null) return out({ type: "result", ok: false, msg: "مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf" });
-        const message = d.message || this.lastMessage(d.target);
-        const result = await this.panelPunish(d);
-        if (result.ok) {
-          const name = String(d.target).trim();
-          const lower = name.toLowerCase();
-          if (d.kind === "mute" || d.kind === "unmute") {
-            if (d.kind === "mute" && ms) this.muteUntil[lower] = Date.now() + ms;
-            else delete this.muteUntil[lower];
-            await this.saveKey("muteUntil", this.muteUntil);
-          }
-          const actions = { kick: "طرد", ban: "حظر", unban: "فك الحظر", mute: "كتم", unmute: "فك الكتم" };
-          await this.record({
-            action: actions[d.kind],
-            target: name,
-            by: d.user,
-            source: "الموقع",
-            reason: String(d.reason || "").slice(0, 200),
-            duration: timed ? d.duration : "",
-            message: String(message || "").slice(0, 300),
-          });
-        }
-        out({ type: "result", ...result });
+        reply(ws, { type: "result", ...(await this.punish(d)) });
       } else if (d.action === "dismiss") {
         const report = this.reports.find((r) => r.id === d.reportId);
         this.reports = this.reports.filter((r) => r.id !== d.reportId);
         await this.saveReports();
         if (report) {
-          await this.record({ action: "تجاهل بلاغ", target: report.target, by: d.user, source: "الموقع", message: report.text });
+          await this.record({ action: "تجاهل بلاغ", target: report.target, by: d.user, source: "الموقع", message: report.text, link: report.link });
         }
-        out({ type: "result", ok: true, msg: "تم إغلاق البلاغ" });
+        reply(ws, { type: "result", ok: true, msg: "تم إغلاق البلاغ" });
       } else if (d.action === "export") {
         const messages = await this.ctx.storage.list({ prefix: "m:" });
         const log = await this.ctx.storage.list({ prefix: "l:" });
-        out({ type: "export", messages: [...messages.values()], log: [...log.values()] });
+        reply(ws, { type: "export", messages: [...messages.values()], log: [...log.values()] });
       } else {
         const pages = Math.max(1, Math.ceil(this.seq / PAGE));
         const page = Math.min(pages, Math.max(1, Math.floor(Number(d.page)) || pages));
         const messages = await this.ctx.storage.list({ start: pad("m:", (page - 1) * PAGE + 1), end: pad("m:", page * PAGE + 1) });
         const log = await this.ctx.storage.list({ prefix: "l:", reverse: true, limit: 200 });
-        out({
+        reply(ws, {
           type: "state",
           asked: d.page,
           page,
@@ -204,6 +111,79 @@ export class ChatRoom extends BaseRoom {
         });
       }
     });
+  }
+
+  async punish(d) {
+    const kind = d.kind;
+    const name = String(d.target || "").trim();
+    const lower = name.toLowerCase();
+    const why = String(d.reason || "").trim().slice(0, 200) || KICK_MESSAGE;
+    const fail = (msg) => ({ ok: false, msg });
+    const timed = kind === "ban" || kind === "mute";
+    const ms = timed ? toMs(d.duration) : 0;
+
+    if (!Object.hasOwn(ACTIONS, kind)) return fail("أمر غير معروف");
+    if (kind === "delete" && !d.messageId) return fail("حدّد رسالة أولًا");
+    if (kind !== "delete" && !name) return fail("حدّد رسالة أو اكتب اسم المستخدم");
+    if (lower === this.ownerLower() && ["kick", "ban", "mute"].includes(kind)) return fail("لا يمكن معاقبة المالك");
+    if (ms === null) return fail("مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf");
+
+    const message = String(d.message || this.lastMessage(name)).slice(0, 300);
+    const online = this.online(name);
+    let msg;
+
+    if (kind === "kick") {
+      if (!online.length) return fail(name + " غير متصل حاليًا");
+      this.kickList(online, why, "kick");
+      msg = "تم طرد " + name;
+    } else if (kind === "ban") {
+      this.bannedUsers.add(lower);
+      if (ms) this.until[lower] = Date.now() + ms;
+      else delete this.until[lower];
+      await this.saveBanned();
+      this.kickList(online, why, "ban");
+      msg = "تم حظر " + name + (online.length ? "" : " (غير متصل الآن)");
+    } else if (kind === "unban") {
+      if (!this.bannedUsers.delete(lower)) return fail(name + " غير محظور");
+      delete this.until[lower];
+      await this.saveBanned();
+      msg = "تم فك الحظر عن " + name;
+    } else if (kind === "mute") {
+      this.gmuted.add(lower);
+      if (ms) this.muteUntil[lower] = Date.now() + ms;
+      else delete this.muteUntil[lower];
+      await this.saveMuted();
+      for (const [ws] of online) reply(ws, { type: "system", message: "تم كتمك، السبب: " + why });
+      msg = "تم كتم " + name;
+    } else if (kind === "unmute") {
+      if (!this.gmuted.delete(lower)) return fail(name + " غير مكتوم");
+      delete this.muteUntil[lower];
+      await this.saveMuted();
+      msg = "تم فك الكتم عن " + name;
+    } else if (kind === "delete") {
+      this.removeMessage(String(d.messageId));
+      msg = "تم حذف الرسالة من الشات";
+    } else {
+      await this.clearProfile(name);
+      msg = "تم حذف صورة ونبذة " + name;
+    }
+
+    if (d.reportId && !kind.startsWith("un")) {
+      this.reports = this.reports.filter((r) => r.id !== d.reportId);
+      await this.saveReports();
+    }
+
+    await this.record({
+      action: ACTIONS[kind],
+      target: name,
+      by: d.user,
+      source: "الموقع",
+      reason: timed || kind === "kick" ? why : "",
+      duration: timed ? d.duration : "",
+      message,
+      link: String(d.link || "").slice(0, 200),
+    });
+    return { ok: true, msg };
   }
 }
 
