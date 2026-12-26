@@ -1,9 +1,10 @@
 import base, { ChatRoom as BaseRoom } from "./index.js";
 
+// يوزر وكلمة سر لكل أدمن في الموقع + رتبة (1-3)
 const USERS = {
-  Joy: "ReplicatedStorage.RE127504827820",
-  H: "111988512514109762737899JXWFKeBC",
-  General: "PY-ATZK-PCKZ-IQY8-46JJASRT",
+  Joy: { key: "ReplicatedStorage.RE127504827820", rank: 3 },
+  H: { key: "111988512514109762737899JXWFKeBC", rank: 2 },
+  General: { key: "PY-ATZK-PCKZ-IQY8-46JJASRT", rank: 1 },
 };
 const PAGE = 20;
 const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
@@ -22,6 +23,7 @@ export class ChatRoom extends BaseRoom {
       await this.ready;
       this.lseq = (await this.ctx.storage.get("lseq")) || 0;
       this.muteUntil = (await this.ctx.storage.get("muteUntil")) || {};
+      this.panelLogins = new Set();
     })();
     return this.logReady;
   }
@@ -44,7 +46,7 @@ export class ChatRoom extends BaseRoom {
   lastMessage(name) {
     const lower = String(name).toLowerCase();
     const found = [...this.messages].reverse().find((m) => m.username.toLowerCase() === lower);
-    return found ? found.message : "";
+    return found ? (found.message || (found.kind === "image" ? "[صورة] " + (found.url || found.assetId) : found.kind === "voice" ? "[صوتية] " + (found.url || found.assetId) : "")) : "";
   }
 
   async record(entry) {
@@ -57,8 +59,9 @@ export class ChatRoom extends BaseRoom {
     const fresh = this.reports.filter((r) => !r.logged);
     for (const r of fresh) r.logged = true;
     await super.saveReports();
+    const kindLabel = { chat: "بلاغ", profile: "بلاغ نبذة/بروفايل", image: "بلاغ صورة", voice: "بلاغ صوتية" };
     for (const r of fresh) {
-      await this.record({ action: "بلاغ", target: r.target, by: r.reporter, source: "السكربت", message: r.text });
+      await this.record({ action: kindLabel[r.kind] || "بلاغ", target: r.target, by: r.reporter, source: "السكربت", message: r.text, kind: r.kind });
     }
   }
 
@@ -86,11 +89,7 @@ export class ChatRoom extends BaseRoom {
 
   async logScript(raw, replies) {
     let data;
-    try {
-      data = JSON.parse(raw);
-    } catch (e) {
-      return;
-    }
+    try { data = JSON.parse(raw); } catch (e) { return; }
     let cmd = data && data.type;
     let args = [data && data.target, data && data.reason];
     if (cmd === "message" && String(data.message || "").startsWith("/")) {
@@ -105,6 +104,8 @@ export class ChatRoom extends BaseRoom {
       unban: ["فك الحظر", "تم فك الحظر"],
       gmute: ["كتم دائم", "تم كتم"],
       gunmute: ["فك الكتم", "تم إلغاء الكتم"],
+      makeadmin: ["تعيين أدمن", "تم تعيين"],
+      demote: ["إزالة أدمن", "تمت إزالة"],
     };
     if (!Object.hasOwn(kinds, cmd)) return;
     const [action, success] = kinds[cmd];
@@ -112,9 +113,7 @@ export class ChatRoom extends BaseRoom {
       try {
         const r = JSON.parse(p);
         return r.type === "system" && r.message.startsWith(success);
-      } catch (e) {
-        return false;
-      }
+      } catch (e) { return false; }
     });
     if (!done) return;
     const all = cmd === "kickall";
@@ -123,9 +122,9 @@ export class ChatRoom extends BaseRoom {
     await this.record({
       action,
       target,
-      by: data.username || this.getOwnerUsername(),
+      by: (data.username || this.getOwnerUsername()),
       source: "السكربت",
-      reason,
+      reason: cmd === "makeadmin" ? "رتبة " + String(data.rank || (args[1] || "")) : reason,
       message: all ? "" : this.lastMessage(target),
     });
   }
@@ -134,19 +133,12 @@ export class ChatRoom extends BaseRoom {
     const gone = () => this.panels.delete(ws);
     ws.addEventListener("close", gone);
     ws.addEventListener("error", gone);
-    const out = (data) => {
-      try {
-        ws.send(JSON.stringify(data));
-      } catch (e) {}
-    };
+    const out = (data) => { try { ws.send(JSON.stringify(data)); } catch (e) {} };
     ws.addEventListener("message", async (event) => {
       let d;
-      try {
-        d = JSON.parse(event.data);
-      } catch (e) {
-        return;
-      }
-      if (!Object.hasOwn(USERS, d.user) || USERS[d.user] !== d.key) return out({ type: "denied" });
+      try { d = JSON.parse(event.data); } catch (e) { return; }
+      const me = Object.hasOwn(USERS, d.user) ? USERS[d.user] : null;
+      if (!me || me.key !== d.key) return out({ type: "denied" });
       this.panels.add(ws);
       this.prune();
       for (const r of this.reports) r.id ||= crypto.randomUUID();
@@ -154,11 +146,17 @@ export class ChatRoom extends BaseRoom {
         const timed = d.kind === "ban" || d.kind === "mute";
         const ms = timed ? toMs(d.duration) : 0;
         if (ms === null) return out({ type: "result", ok: false, msg: "مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf" });
+        const name = String(d.target || "").trim();
+        const lower = name.toLowerCase();
+        const targetRank = lower === this.ownerLower() ? 99 : this.admins.get(lower) || 0;
+        // صلاحيات الرتب: الطرد لمن هو أقل رتبة، الحظر/الكتم رتبة 2+، الفك رتبة 3
+        if (d.kind === "kick" && (me.rank < 1 || me.rank <= targetRank)) return out({ type: "result", ok: false, msg: "صلاحية غير كافية (تحتاج رتبة أعلى من الهدف)" });
+        if ((d.kind === "ban" || d.kind === "mute") && me.rank < 2) return out({ type: "result", ok: false, msg: "الحظر/الكتم من الموقع يتطلب رتبة 2 أو 3" });
+        if ((d.kind === "unban" || d.kind === "unmute") && me.rank < 3) return out({ type: "result", ok: false, msg: "فك العقوبات يتطلب رتبة 3" });
+        if (lower === this.ownerLower() && ["kick", "ban", "mute"].includes(d.kind)) return out({ type: "result", ok: false, msg: "لا يمكن معاقبة المالك" });
         const message = d.message || this.lastMessage(d.target);
         const result = await this.panelPunish(d);
         if (result.ok) {
-          const name = String(d.target).trim();
-          const lower = name.toLowerCase();
           if (d.kind === "mute" || d.kind === "unmute") {
             if (d.kind === "mute" && ms) this.muteUntil[lower] = Date.now() + ms;
             else delete this.muteUntil[lower];
@@ -166,13 +164,9 @@ export class ChatRoom extends BaseRoom {
           }
           const actions = { kick: "طرد", ban: "حظر", unban: "فك الحظر", mute: "كتم", unmute: "فك الكتم" };
           await this.record({
-            action: actions[d.kind],
-            target: name,
-            by: d.user,
-            source: "الموقع",
-            reason: String(d.reason || "").slice(0, 200),
-            duration: timed ? d.duration : "",
-            message: String(message || "").slice(0, 300),
+            action: actions[d.kind], target: name, by: d.user + " (رتبة " + me.rank + ")",
+            source: "الموقع", reason: String(d.reason || "").slice(0, 200),
+            duration: timed ? d.duration : "", message: String(message || "").slice(0, 300),
           });
         }
         out({ type: "result", ...result });
@@ -180,9 +174,7 @@ export class ChatRoom extends BaseRoom {
         const report = this.reports.find((r) => r.id === d.reportId);
         this.reports = this.reports.filter((r) => r.id !== d.reportId);
         await this.saveReports();
-        if (report) {
-          await this.record({ action: "تجاهل بلاغ", target: report.target, by: d.user, source: "الموقع", message: report.text });
-        }
+        if (report) await this.record({ action: "تجاهل بلاغ", target: report.target, by: d.user, source: "الموقع", message: report.text });
         out({ type: "result", ok: true, msg: "تم إغلاق البلاغ" });
       } else if (d.action === "export") {
         const messages = await this.ctx.storage.list({ prefix: "m:" });
@@ -193,15 +185,7 @@ export class ChatRoom extends BaseRoom {
         const page = Math.min(pages, Math.max(1, Math.floor(Number(d.page)) || pages));
         const messages = await this.ctx.storage.list({ start: pad("m:", (page - 1) * PAGE + 1), end: pad("m:", page * PAGE + 1) });
         const log = await this.ctx.storage.list({ prefix: "l:", reverse: true, limit: 200 });
-        out({
-          type: "state",
-          asked: d.page,
-          page,
-          pages,
-          messages: [...messages.values()],
-          reports: [...this.reports].reverse(),
-          log: [...log.values()],
-        });
+        out({ type: "state", asked: d.page, page, pages, messages: [...messages.values()], reports: [...this.reports].reverse(), log: [...log.values()] });
       }
     });
   }
