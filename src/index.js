@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-export const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
+const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
 const HISTORY_LIMIT = 30;
 const MAX_REPORTS = 200;
 const RATE_LIMIT_PER_USER = 15;
@@ -20,6 +20,20 @@ const COMMANDS = ["help", "list", "users", "kick", "kickall", "ban", "unban", "g
 const ADMIN_TAIL = "mamamamamammmamalllllllllllllllll";
 const TOKEN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ĵìþŵĝ";
 
+const PANEL_PASS = "MLT15.9VersonASRT23.7719.34Galaxy";
+const PAGE = 20;
+const MAX_PINNED = 5;
+const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
+const ACTIONS = {
+  kick: "طرد",
+  ban: "حظر",
+  unban: "فك الحظر",
+  mute: "كتم",
+  unmute: "فك الكتم",
+  delete: "حذف رسالة",
+  clearprofile: "حذف صورة ونبذة",
+};
+
 const SCRIPT_SOURCES = [
   "https://raw.githubusercontent.com/Hussein516/Script/main/Idk",
   "https://cdn.jsdelivr.net/gh/Hussein516/Script@main/Idk",
@@ -27,7 +41,7 @@ const SCRIPT_SOURCES = [
 
 const EMBEDDED_SCRIPT_FALLBACK = "warn('[Chat] فشل تحميل السكربت من Worker')\n";
 
-export function reply(ws, payload) {
+function reply(ws, payload) {
   try {
     ws.send(JSON.stringify(payload));
   } catch (e) {}
@@ -37,6 +51,17 @@ function shut(ws) {
   try {
     ws.close();
   } catch (e) {}
+}
+
+function pad(prefix, n) {
+  return prefix + String(n).padStart(10, "0");
+}
+
+function toMs(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (v === "inf") return 0;
+  const m = v.match(/^(\d+)\s*([smhdw])$/);
+  return m && Number(m[1]) > 0 ? Number(m[1]) * UNITS[m[2]] : null;
 }
 
 function newId() {
@@ -105,6 +130,10 @@ export class ChatRoom extends DurableObject {
     this.until = {};
     this.muteUntil = {};
     this.reports = [];
+    this.pinned = [];
+    this.panels = new Set();
+    this.seq = 0;
+    this.lseq = 0;
     this.pingTimer = null;
     this.ready = this.loadState();
   }
@@ -118,6 +147,9 @@ export class ChatRoom extends DurableObject {
     this.muteUntil = await get("muteUntil", {});
     this.reports = await get("reports", []);
     for (const r of this.reports) r.id ||= crypto.randomUUID();
+    this.pinned = await get("pinned", []);
+    this.seq = await get("seq", 0);
+    this.lseq = await get("lseq", 0);
   }
 
   async saveKey(key, value) {
@@ -138,13 +170,174 @@ export class ChatRoom extends DurableObject {
 
   async saveReports() {
     await this.saveKey("reports", this.reports);
+    this.changed();
   }
 
-  async persist() {}
+  changed() {
+    for (const ws of this.panels) reply(ws, { type: "changed" });
+  }
 
-  async record() {}
+  async persist(msg) {
+    this.seq += 1;
+    await this.ctx.storage.put({ [pad("m:", this.seq)]: msg, seq: this.seq });
+    this.changed();
+  }
 
-  changed() {}
+  async record(entry) {
+    this.lseq += 1;
+    await this.ctx.storage.put({
+      [pad("l:", this.lseq)]: { at: Date.now(), ...entry },
+      lseq: this.lseq,
+    });
+    this.changed();
+  }
+
+  panelUser(d) {
+    return d.key === (this.env.PANEL_PASSWORD || PANEL_PASS) ? "المالك" : null;
+  }
+
+  panelSession(ws) {
+    const gone = () => this.panels.delete(ws);
+    ws.addEventListener("close", gone);
+    ws.addEventListener("error", gone);
+    ws.addEventListener("message", async (event) => {
+      let d;
+      try {
+        d = JSON.parse(event.data);
+      } catch (e) {
+        return;
+      }
+      await this.ready;
+      const by = d ? this.panelUser(d) : null;
+      if (!by) return reply(ws, { type: "denied" });
+      this.panels.add(ws);
+      await this.prune();
+      if (d.action === "punish") {
+        reply(ws, { type: "result", ...(await this.punish(d, by)) });
+      } else if (d.action === "dismiss") {
+        const report = this.reports.find((r) => r.id === d.reportId);
+        this.reports = this.reports.filter((r) => r.id !== d.reportId);
+        await this.saveReports();
+        if (report) {
+          await this.record({
+            action: "تجاهل بلاغ",
+            target: report.target,
+            by,
+            source: "الموقع",
+            message: report.text,
+            link: report.link,
+          });
+        }
+        reply(ws, { type: "result", ok: true, msg: "تم إغلاق البلاغ" });
+      } else if (d.action === "export") {
+        const messages = await this.ctx.storage.list({ prefix: "m:" });
+        const log = await this.ctx.storage.list({ prefix: "l:" });
+        reply(ws, {
+          type: "export",
+          messages: [...messages.values()],
+          log: [...log.values()],
+        });
+      } else {
+        const pages = Math.max(1, Math.ceil(this.seq / PAGE));
+        const page = Math.min(pages, Math.max(1, Math.floor(Number(d.page)) || pages));
+        const messages = await this.ctx.storage.list({
+          start: pad("m:", (page - 1) * PAGE + 1),
+          end: pad("m:", page * PAGE + 1),
+        });
+        const log = await this.ctx.storage.list({
+          prefix: "l:",
+          reverse: true,
+          limit: 200,
+        });
+        reply(ws, {
+          type: "state",
+          asked: d.page,
+          page,
+          pages,
+          messages: [...messages.values()],
+          reports: [...this.reports].reverse(),
+          log: [...log.values()],
+        });
+      }
+    });
+  }
+
+  async punish(d, by) {
+    const kind = d.kind;
+    const name = String(d.target || "").trim();
+    const lower = name.toLowerCase();
+    const why = String(d.reason || "").trim().slice(0, 200) || KICK_MESSAGE;
+    const fail = (msg) => ({ ok: false, msg });
+    const timed = kind === "ban" || kind === "mute";
+    const ms = timed ? toMs(d.duration) : 0;
+
+    if (!Object.hasOwn(ACTIONS, kind)) return fail("أمر غير معروف");
+    if (kind === "delete" && !d.messageId) return fail("حدد رسالة أولاً");
+    if (kind !== "delete" && !name) return fail("حدد رسالة أو اكتب اسم المستخدم");
+    if (this.isOwnerName(lower) && ["kick", "ban", "mute"].includes(kind)) {
+      return fail("لا يمكن معاقبة المالك");
+    }
+    if (ms === null) return fail("مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf");
+
+    const message = String(d.message || this.lastMessage(name)).slice(0, 300);
+    const online = this.online(name);
+    let msg;
+
+    if (kind === "kick") {
+      if (!online.length) return fail(name + " غير متصل حالياً");
+      this.kickList(online, why, "kick");
+      msg = "تم طرد " + name;
+    } else if (kind === "ban") {
+      this.bannedUsers.add(lower);
+      if (ms) this.until[lower] = Date.now() + ms;
+      else delete this.until[lower];
+      await this.saveBanned();
+      this.kickList(online, why, "ban");
+      msg = "تم حظر " + name + (online.length ? "" : " (غير متصل الآن)");
+    } else if (kind === "unban") {
+      if (!this.bannedUsers.delete(lower)) return fail(name + " غير محظور");
+      delete this.until[lower];
+      await this.saveBanned();
+      msg = "تم فك الحظر عن " + name;
+    } else if (kind === "mute") {
+      this.gmuted.add(lower);
+      if (ms) this.muteUntil[lower] = Date.now() + ms;
+      else delete this.muteUntil[lower];
+      await this.saveMuted();
+      for (const [ws] of online) {
+        reply(ws, { type: "system", message: "تم كتمك، السبب: " + why });
+      }
+      msg = "تم كتم " + name;
+    } else if (kind === "unmute") {
+      if (!this.gmuted.delete(lower)) return fail(name + " غير مكتوم");
+      delete this.muteUntil[lower];
+      await this.saveMuted();
+      msg = "تم فك الكتم عن " + name;
+    } else if (kind === "delete") {
+      this.removeMessage(String(d.messageId));
+      msg = "تم حذف الرسالة من الشات";
+    } else {
+      await this.clearProfile(name);
+      msg = "تم حذف صورة ونبذة " + name;
+    }
+
+    if (d.reportId && !kind.startsWith("un")) {
+      this.reports = this.reports.filter((r) => r.id !== d.reportId);
+      await this.saveReports();
+    }
+
+    await this.record({
+      action: ACTIONS[kind],
+      target: name,
+      by,
+      source: "الموقع",
+      reason: timed || kind === "kick" ? why : "",
+      duration: timed ? d.duration : "",
+      message,
+      link: String(d.link || "").slice(0, 200),
+    });
+    return { ok: true, msg };
+  }
 
   async prune() {
     const now = Date.now();
@@ -194,11 +387,13 @@ export class ChatRoom extends DurableObject {
   }
 
   ownerName() {
-    return this.env.OWNER_USERNAME || "maalek_1234";
+    return this.env.OWNER_USERNAME || "maalek_1234,haAaiderz";
   }
 
-  ownerLower() {
-    return this.ownerName().toLowerCase();
+  isOwnerName(lower) {
+    return this.ownerName()
+      .split(",")
+      .some((n) => n.trim().toLowerCase() === lower);
   }
 
   isOwnerToken(raw) {
@@ -274,6 +469,11 @@ export class ChatRoom extends DurableObject {
   removeMessage(id) {
     if (!id) return;
     this.messages = this.messages.filter((m) => m.id !== id);
+    if (this.pinned.some((p) => p.id === id)) {
+      this.pinned = this.pinned.filter((p) => p.id !== id);
+      this.saveKey("pinned", this.pinned);
+      this.broadcast({ type: "pinned_update", pinned: this.pinned });
+    }
     this.broadcast({ type: "delete", id });
   }
 
@@ -363,6 +563,13 @@ export class ChatRoom extends DurableObject {
       return new Response("Bans reset: " + count, { status: 200, headers: textHeaders });
     }
 
+    if (request.headers.get("Upgrade") === "websocket" && path === "/panel-ws") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      this.panelSession(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
     if (request.headers.get("Upgrade") === "websocket") {
       const [client, server] = Object.values(new WebSocketPair());
       this.handleSession(server);
@@ -433,7 +640,7 @@ export class ChatRoom extends DurableObject {
     if (!NAME_RULE.test(name)) return;
     const lower = name.toLowerCase();
     if (this.isOwnerToken(data.token)) s.isOwner = true;
-    if (lower === this.ownerLower() && !s.isOwner) return say("اسم المالك محجوز. اختر اسمًا آخر.");
+    if (this.isOwnerName(lower) && !s.isOwner) return say("اسم المالك محجوز. اختر اسمًا آخر.");
 
     const admin = this.ranks[lower];
     if (admin && !s.isOwner) {
@@ -488,6 +695,7 @@ export class ChatRoom extends DurableObject {
     reply(ws, { type: "history", messages: history });
     reply(ws, { type: "presence", users, roles, ranks, avatars });
     reply(ws, { type: "role", role: this.roleOf(s), rank: this.rankOf(s) });
+    if (this.pinned.length) reply(ws, { type: "pinned_update", pinned: this.pinned });
     this.broadcast(
       { type: "join", username: name, role: this.roleOf(s), rank: this.rankOf(s), avatar: s.avatar },
       s,
@@ -511,7 +719,39 @@ export class ChatRoom extends DurableObject {
       if (!s.username) return;
     }
 
+    if (!s.isOwner && this.bannedUsers.has(s.username.toLowerCase())) {
+      s.dead = true;
+      this.removeSession(ws);
+      setTimeout(() => {
+        reply(ws, { error: "banned" });
+        shut(ws);
+      }, BAN_DELAY_MS);
+      return;
+    }
+
     if (data.type === "hello" || data.type === "pong") return;
+
+    if (data.type === "announcement") {
+      if (!s.isOwner) return reply(ws, { error: "not_allowed" });
+      const message = String(data.message || "").slice(0, 180);
+      if (!message) return;
+      this.broadcast({ type: "announcement", message });
+      await this.record({ action: "إعلان", target: "الجميع", by: s.username, source: "السكربت", message });
+      return;
+    }
+
+    if (data.type === "pin_message") {
+      if (!s.isOwner) return reply(ws, { error: "not_allowed" });
+      const found = this.messages.find((m) => m.id === data.messageId);
+      if (!found) return say("الرسالة لم تعد متوفرة.");
+      this.pinned = this.pinned.filter((p) => p.id !== found.id);
+      this.pinned.push({ id: found.id, username: found.username, message: found.message });
+      if (this.pinned.length > MAX_PINNED) this.pinned.shift();
+      await this.saveKey("pinned", this.pinned);
+      this.broadcast({ type: "pinned_update", pinned: this.pinned });
+      await this.record({ action: "تثبيت رسالة", target: found.username, by: s.username, source: "السكربت", message: found.message });
+      return;
+    }
 
     const muted = !s.isOwner && this.gmuted.has(s.username.toLowerCase());
 
@@ -536,7 +776,7 @@ export class ChatRoom extends DurableObject {
         return;
       }
       const target = String(data.target || "").toLowerCase().trim();
-      if (!target || target === this.ownerLower()) return;
+      if (!target || this.isOwnerName(target)) return;
       const banning = data.type === "ban";
       if (banning) this.bannedUsers.add(target);
       else this.bannedUsers.delete(target);
@@ -556,7 +796,7 @@ export class ChatRoom extends DurableObject {
   async chat(ws, s, text, rawMedia, muted) {
     const media = this.cleanMedia(rawMedia);
     if (rawMedia && !media) {
-      return reply(ws, { type: "system", message: "الملف غير مقبول: صورة png/jpg أو صوت mp3/ogg/wav من catbox.moe أو ID روبلوكس." });
+      return reply(ws, { type: "system", message: "الملف غير مقبول: صورة png/jpg أو صوت mp3/ogg/wav من catbox.moe أو رقم من روبلوكس." });
     }
     if ((!text && !media) || !this.allowed(ws, s, text)) return;
     const msg = {
@@ -615,9 +855,9 @@ export class ChatRoom extends DurableObject {
       link = profile.avatar || "";
     }
     if (!target || (!text && !link)) return;
-    if (lower === this.ownerLower()) return say("لا يمكن الإبلاغ عن هذا المستخدم.");
+    if (this.isOwnerName(lower)) return say("لا يمكن الإبلاغ عن هذا المستخدم.");
     if (messageId && this.reports.some((r) => r.messageId === messageId && r.reporter === s.username)) {
-      return say("بلغت عن هذه الرسالة من قبل.");
+      return say("سبق أن أبلغت عن هذه الرسالة.");
     }
     this.reports.push({ id: crypto.randomUUID(), at: Date.now(), reporter: s.username, target, kind, text, link, messageId });
     if (this.reports.length > MAX_REPORTS) this.reports.shift();
@@ -639,7 +879,7 @@ export class ChatRoom extends DurableObject {
     const lower = who.toLowerCase();
     const profile = (await this.ctx.storage.get("p:" + lower)) || {};
     const found = this.online(who)[0];
-    const rank = lower === this.ownerLower() ? 4 : found ? this.rankOf(found[1]) : this.ranks[lower]?.rank || 0;
+    const rank = this.isOwnerName(lower) ? 4 : found ? this.rankOf(found[1]) : this.ranks[lower]?.rank || 0;
     reply(ws, { type: "profile", username: who, avatar: profile.avatar || "", bio: profile.bio || "", rank, open: true });
   }
 
@@ -678,7 +918,7 @@ export class ChatRoom extends DurableObject {
           ? "الأوامر: /kick /ban /unban /kickall /list /makeadmin الاسم 1-3 /demote /gmute /gunmute"
           : rank > 0
           ? "الأمر المتاح: /kick"
-          : "ما عندكش صلاحيات إدارية."
+          : "ليست لديك صلاحيات إدارية."
       );
     }
     if (rank < 4 && !(rank > 0 && cmd === "kick")) return reply(ws, { error: "not_allowed" });
@@ -694,7 +934,7 @@ export class ChatRoom extends DurableObject {
         if (this.roleOf(x) === "admin") entry += " (ادمن رتبة " + x.rank + ")";
         return entry;
       });
-      return say(list.length ? "المتصلون (" + list.length + "): " + list.join(" | ") : "مافيش حد متصل حاليًا.");
+      return say(list.length ? "المتصلون (" + list.length + "): " + list.join(" | ") : "لا يوجد أحد متصل حالياً.");
     }
 
     if (cmd === "kickall") {
@@ -730,7 +970,7 @@ export class ChatRoom extends DurableObject {
       if (isBan) {
         const names = matches.length
           ? matches.filter((m) => !m.session.isOwner).map((m) => m.session.username.toLowerCase())
-          : lower !== this.ownerLower() ? [lower] : [];
+          : !this.isOwnerName(lower) ? [lower] : [];
         for (const n of names) {
           this.bannedUsers.add(n);
           delete this.until[n];
@@ -757,7 +997,7 @@ export class ChatRoom extends DurableObject {
       return say((isBan ? "تم حظر: " : "تم طرد: ") + names + (reason ? " — السبب: " + reason : ""));
     }
 
-    if (lower === this.ownerLower()) return say("لا يمكن تطبيق هذا الأمر على المالك.");
+    if (this.isOwnerName(lower)) return say("لا يمكن تطبيق هذا الأمر على المالك.");
 
     if (cmd === "gmute") {
       this.gmuted.add(lower);
@@ -787,10 +1027,10 @@ export class ChatRoom extends DurableObject {
     }
 
     const level = Number(cmd.slice("makeadmin".length) || rest[0] || 1);
-    if (![1, 2, 3].includes(level)) return say("الرتبة لازم 1 أو 2 أو 3.");
+    if (![1, 2, 3].includes(level)) return say("يجب أن تكون الرتبة 1 أو 2 أو 3.");
     const found = this.online(name);
     if (found.length !== 1) {
-      return say(found.length ? "أكثر من شخص متصل بنفس الاسم، ما تم التعيين." : "لازم الشخص يكون متصل حتى يستلم ملف الأدمن.");
+      return say(found.length ? "أكثر من شخص متصل بالاسم نفسه، لم يتم التعيين." : "يجب أن يكون الشخص متصلاً ليستلم ملف الأدمن.");
     }
     const [target, ts] = found[0];
     const token = randomToken();
