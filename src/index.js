@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
+export const KICK_MESSAGE = "تم طردك بسبب مخالفة قوانين الشات";
 const HISTORY_LIMIT = 30;
 const MAX_REPORTS = 200;
 const RATE_LIMIT_PER_USER = 15;
@@ -11,12 +11,20 @@ const MAX_NAME_LEN = 32;
 const MAX_MESSAGE_LEN = 300;
 const MAX_BIO_LEN = 150;
 const MAX_PACKET_LEN = 4000;
+const MAX_URL_LEN = 500;
 const BAN_DELAY_MS = 8000;
+const KICK_CLOSE_MS = 15000;
 const HIDE_AFTER_REPORTS = 3;
+const SONG_DAILY_LIMIT = 5;
+const MAX_SONGS = 400;
+const MAX_TITLE_LEN = 50;
+const MAX_DESC_LEN = 200;
+const FRAMES = ["ghurab", "gold", "frost"];
 const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
 const MEDIA_TYPES = { image: /\.(png|jpe?g)$/i, audio: /\.(mp3|ogg|wav)$/i };
-const REPORT_KINDS = ["text", "image", "audio", "avatar", "bio"];
-const COMMANDS = ["help", "list", "users", "kick", "kickall", "ban", "unban", "gmute", "gunmute", "makeadmin", "makeadmin1", "makeadmin2", "makeadmin3", "demote"];
+const MEDIA_HOSTS_DEFAULT = "files.catbox.moe,litter.catbox.moe,cdn.discordapp.com,media.discordapp.net,i.ibb.co,i.imgur.com";
+const REPORT_KINDS = ["text", "image", "audio", "avatar", "bio", "song"];
+const COMMANDS = ["help", "list", "users", "kick", "kickall", "ban", "unban", "gmute", "gunmute", "makeadmin", "makeadmin1", "makeadmin2", "makeadmin3", "demote", "vip", "unvip"];
 const ADMIN_TAIL = "mamamamamammmamalllllllllllllllll";
 const TOKEN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ĵìþŵĝ";
 
@@ -33,6 +41,11 @@ const ACTIONS = {
   delete: "حذف رسالة",
   clearprofile: "حذف صورة ونبذة",
 };
+export const EXTRA_ACTIONS = {
+  frameban: "منع الإطارات",
+  frameunban: "السماح بالإطارات",
+  delsong: "حذف أغنية",
+};
 
 const SCRIPT_SOURCES = [
   "https://raw.githubusercontent.com/Hussein516/Script/main/Idk",
@@ -41,7 +54,7 @@ const SCRIPT_SOURCES = [
 
 const EMBEDDED_SCRIPT_FALLBACK = "warn('[Chat] فشل تحميل السكربت من Worker')\n";
 
-function reply(ws, payload) {
+export function reply(ws, payload) {
   try {
     ws.send(JSON.stringify(payload));
   } catch (e) {}
@@ -66,6 +79,14 @@ function toMs(raw) {
 
 function newId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+function maskName(name) {
+  return String(name).slice(0, 3) + "***";
+}
+
+function today() {
+  return new Date(Date.now() + 3 * 36e5).toISOString().slice(0, 10);
 }
 
 function shiftDigits(text) {
@@ -131,6 +152,11 @@ export class ChatRoom extends DurableObject {
     this.muteUntil = {};
     this.reports = [];
     this.pinned = [];
+    this.vips = new Set();
+    this.frames = {};
+    this.frameBans = {};
+    this.songs = new Map();
+    this.songSeq = 10000;
     this.panels = new Set();
     this.seq = 0;
     this.lseq = 0;
@@ -148,6 +174,12 @@ export class ChatRoom extends DurableObject {
     this.reports = await get("reports", []);
     for (const r of this.reports) r.id ||= crypto.randomUUID();
     this.pinned = await get("pinned", []);
+    this.vips = new Set(await get("vips", []));
+    this.frames = await get("frames", {});
+    this.frameBans = await get("frameBans", {});
+    this.songSeq = await get("songSeq", 10000);
+    const stored = await this.ctx.storage.list({ prefix: "song:" });
+    this.songs = new Map([...stored.values()].map((song) => [song.id, song]));
     this.seq = await get("seq", 0);
     this.lseq = await get("lseq", 0);
   }
@@ -171,6 +203,11 @@ export class ChatRoom extends DurableObject {
   async saveReports() {
     await this.saveKey("reports", this.reports);
     this.changed();
+  }
+
+  async saveVips() {
+    await this.saveKey("vips", Array.from(this.vips));
+    await this.saveKey("frames", this.frames);
   }
 
   changed() {
@@ -264,6 +301,7 @@ export class ChatRoom extends DurableObject {
 
   async punish(d, by) {
     const kind = d.kind;
+    if (Object.hasOwn(EXTRA_ACTIONS, kind)) return this.extraAction(d, by);
     const name = String(d.target || "").trim();
     const lower = name.toLowerCase();
     const why = String(d.reason || "").trim().slice(0, 200) || KICK_MESSAGE;
@@ -334,7 +372,62 @@ export class ChatRoom extends DurableObject {
       reason: timed || kind === "kick" ? why : "",
       duration: timed ? d.duration : "",
       message,
-      link: String(d.link || "").slice(0, 200),
+      link: String(d.link || "").slice(0, MAX_URL_LEN),
+    });
+    return { ok: true, msg };
+  }
+
+  async extraAction(d, by) {
+    const kind = d.kind;
+    const name = String(d.target || "").trim();
+    const lower = name.toLowerCase();
+    const why = String(d.reason || "").trim().slice(0, 200);
+    const fail = (msg) => ({ ok: false, msg });
+    let msg;
+    let message = "";
+
+    if (kind === "delsong") {
+      const song = this.songs.get(Number(d.songId));
+      if (!song) return fail("حدد بلاغ أغنية أولاً");
+      message = song.title;
+      await this.removeSong(song.id);
+      msg = "تم حذف الأغنية";
+    } else {
+      if (!name) return fail("حدد رسالة أو اكتب اسم المستخدم");
+      if (this.isOwnerName(lower)) return fail("لا يمكن معاقبة المالك");
+      if (kind === "frameban") {
+        const ms = toMs(d.duration);
+        if (ms === null) return fail("مدة غير صحيحة، استخدم 1m أو 1h أو 1d أو 1w أو inf");
+        this.frameBans[lower] = ms ? Date.now() + ms : 0;
+        delete this.frames[lower];
+        for (const [ws] of this.online(name)) {
+          reply(ws, { type: "system", message: "تمت إزالة إطارك ومنعك من الإطارات" + (why ? "، السبب: " + why : "") });
+        }
+        msg = "تم منع " + name + " من الإطارات";
+      } else {
+        if (this.frameBans[lower] === undefined) return fail(name + " غير ممنوع من الإطارات");
+        delete this.frameBans[lower];
+        msg = "تم السماح لـ " + name + " بالإطارات";
+      }
+      await this.saveKey("frameBans", this.frameBans);
+      await this.saveKey("frames", this.frames);
+      this.pushCosmetics(name);
+    }
+
+    if (d.reportId && kind !== "frameunban") {
+      this.reports = this.reports.filter((r) => r.id !== d.reportId);
+      await this.saveReports();
+    }
+
+    await this.record({
+      action: EXTRA_ACTIONS[kind],
+      target: name,
+      by,
+      source: "الموقع",
+      reason: why,
+      duration: kind === "frameban" ? d.duration : "",
+      message,
+      link: String(d.link || "").slice(0, MAX_URL_LEN),
     });
     return { ok: true, msg };
   }
@@ -353,6 +446,31 @@ export class ChatRoom extends DurableObject {
       delete this.muteUntil[name];
       await this.saveMuted();
     }
+    for (const [name, end] of Object.entries(this.frameBans)) {
+      if (end === 0 || now < end) continue;
+      delete this.frameBans[name];
+      await this.saveKey("frameBans", this.frameBans);
+    }
+  }
+
+  isVip(name) {
+    const lower = String(name || "").toLowerCase();
+    return this.isOwnerName(lower) || this.vips.has(lower);
+  }
+
+  frameBlocked(lower) {
+    const end = this.frameBans[lower];
+    return end !== undefined && (end === 0 || Date.now() < end);
+  }
+
+  cosmetics(name) {
+    const lower = String(name || "").toLowerCase();
+    const vip = this.isVip(lower);
+    return { vip, frame: vip && !this.frameBlocked(lower) ? this.frames[lower] || "" : "" };
+  }
+
+  pushCosmetics(name) {
+    this.broadcast({ type: "cosmetics", username: name, ...this.cosmetics(name) });
   }
 
   containsLink(text) {
@@ -369,11 +487,11 @@ export class ChatRoom extends DurableObject {
     } catch (e) {
       return "";
     }
-    const hosts = String(this.env.MEDIA_HOSTS || "files.catbox.moe,litter.catbox.moe")
+    const hosts = String(this.env.MEDIA_HOSTS || MEDIA_HOSTS_DEFAULT)
       .split(",")
       .map((h) => h.trim().toLowerCase());
     if (url.protocol !== "https:" || !hosts.includes(url.hostname)) return "";
-    if (!MEDIA_TYPES[kind].test(url.pathname) || url.href.length > 200) return "";
+    if (!MEDIA_TYPES[kind].test(url.pathname) || url.href.length > MAX_URL_LEN) return "";
     return url.href;
   }
 
@@ -394,6 +512,10 @@ export class ChatRoom extends DurableObject {
     return this.ownerName()
       .split(",")
       .some((n) => n.trim().toLowerCase() === lower);
+  }
+
+  shownName(name) {
+    return this.isOwnerName(String(name).toLowerCase()) ? maskName(name) : name;
   }
 
   isOwnerToken(raw) {
@@ -430,7 +552,14 @@ export class ChatRoom extends DurableObject {
   }
 
   kickList(list, reason, style) {
-    for (const [ws, s] of list) reply(ws, { error: "kicked", target: s.username, reason, style });
+    for (const [ws, s] of list) {
+      reply(ws, { error: "kicked", target: s.username, reason, style });
+      s.dead = true;
+      setTimeout(() => {
+        shut(ws);
+        this.removeSession(ws);
+      }, KICK_CLOSE_MS);
+    }
   }
 
   lastMessage(name) {
@@ -526,12 +655,12 @@ export class ChatRoom extends DurableObject {
     for (const [ws, s] of this.joined()) {
       const uname = s.username.toLowerCase();
       const dname = s.displayName.toLowerCase();
-      const isExact = uname === target || dname === target || s.userId === target;
+      const isExact = uname === target || s.userId === target;
       const isPartial = uname.startsWith(target) || dname.startsWith(target);
       if (isExact || isPartial) matches.push({ ws, session: s, exact: isExact });
     }
-    matches.sort((a, b) => (b.exact ? 1 : 0) - (a.exact ? 1 : 0));
-    return matches;
+    const exact = matches.filter((m) => m.exact);
+    return exact.length ? exact : matches;
   }
 
   async fetch(request) {
@@ -548,7 +677,8 @@ export class ChatRoom extends DurableObject {
       for (const r of this.reports.slice().reverse()) {
         lines.push(
           "[" + new Date(r.at).toISOString() + "] " + r.reporter + " -> " + r.target + " : " +
-            String(r.text).replace(/\s+/g, " ") + (r.link ? " | " + r.link : "")
+            String(r.text).replace(/\s+/g, " ") + (r.reason ? " | " + String(r.reason).replace(/\s+/g, " ") : "") +
+            (r.link ? " | " + r.link : "")
         );
       }
       return new Response(lines.join("\n"), { status: 200, headers: textHeaders });
@@ -582,7 +712,8 @@ export class ChatRoom extends DurableObject {
         online: this.joined().length,
         cachedMessages: this.messages.length,
         banned: this.bannedUsers.size,
-        users: this.joined().map(([, s]) => s.username),
+        songs: this.songs.size,
+        users: this.joined().map(([, s]) => this.shownName(s.username)),
         time: new Date().toISOString(),
       }),
       { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }
@@ -680,24 +811,45 @@ export class ChatRoom extends DurableObject {
     const roles = {};
     const ranks = {};
     const avatars = {};
+    const vips = {};
+    const frames = {};
+    for (const owner of this.ownerName().split(",")) {
+      const key = owner.trim().toLowerCase();
+      roles[key] = "owner";
+      ranks[key] = 4;
+    }
+    for (const [key, entry] of Object.entries(this.ranks)) {
+      if (roles[key]) continue;
+      roles[key] = "admin";
+      ranks[key] = entry.rank;
+    }
+    const known = new Set([...Object.keys(roles), ...this.vips]);
     for (const [, x] of this.joined()) {
       if (!this.reach(s, x)) continue;
       const key = x.username.toLowerCase();
       users.push(x.username);
+      known.add(key);
       if (this.rankOf(x) > 0) {
         roles[key] = this.roleOf(x);
         ranks[key] = this.rankOf(x);
       }
       if (x.avatar) avatars[key] = x.avatar;
     }
+    for (const key of known) {
+      const look = this.cosmetics(key);
+      if (look.vip) vips[key] = true;
+      if (look.frame) frames[key] = look.frame;
+    }
 
-    const history = this.messages.filter((m) => this.reach(m, s)).map(({ scope, room, ...m }) => m);
+    const history = this.messages
+      .filter((m) => this.reach(m, s))
+      .map(({ scope, room, ...m }) => ({ ...m, ...this.cosmetics(m.username) }));
     reply(ws, { type: "history", messages: history });
-    reply(ws, { type: "presence", users, roles, ranks, avatars });
+    reply(ws, { type: "presence", users, roles, ranks, avatars, vips, frames });
     reply(ws, { type: "role", role: this.roleOf(s), rank: this.rankOf(s) });
     if (this.pinned.length) reply(ws, { type: "pinned_update", pinned: this.pinned });
     this.broadcast(
-      { type: "join", username: name, role: this.roleOf(s), rank: this.rankOf(s), avatar: s.avatar },
+      { type: "join", username: name, role: this.roleOf(s), rank: this.rankOf(s), avatar: s.avatar, ...this.cosmetics(name) },
       s,
       ws
     );
@@ -767,6 +919,8 @@ export class ChatRoom extends DurableObject {
     if (data.type === "report") return this.report(ws, s, data);
     if (data.type === "profile_get") return this.sendProfile(ws, data.target);
     if (data.type === "profile_set") return this.setProfile(ws, s, data, muted);
+    if (data.type === "frame_set") return this.setFrame(ws, s, data);
+    if (typeof data.type === "string" && data.type.startsWith("song_")) return this.handleSong(ws, s, data, muted);
 
     if (data.type === "delete" || data.type === "ban" || data.type === "unban") {
       if (!s.isOwner) return reply(ws, { error: "not_allowed" });
@@ -782,6 +936,7 @@ export class ChatRoom extends DurableObject {
       else this.bannedUsers.delete(target);
       delete this.until[target];
       await this.saveBanned();
+      if (banning) this.kickList(this.online(target), String(data.reason || "").slice(0, 200) || KICK_MESSAGE, "ban");
       await this.record({ action: banning ? "حظر دائم" : "فك الحظر", target, by: s.username, source: "السكربت", message: this.lastMessage(target) });
       return say((banning ? "تم حظر " : "تم فك الحظر عن ") + target);
     }
@@ -796,7 +951,7 @@ export class ChatRoom extends DurableObject {
   async chat(ws, s, text, rawMedia, muted) {
     const media = this.cleanMedia(rawMedia);
     if (rawMedia && !media) {
-      return reply(ws, { type: "system", message: "الملف غير مقبول: صورة png/jpg أو صوت mp3/ogg/wav من catbox.moe أو رقم من روبلوكس." });
+      return reply(ws, { type: "system", message: "الملف غير مقبول: صورة png/jpg أو صوت mp3/ogg/wav من catbox.moe أو Discord أو رقم من روبلوكس." });
     }
     if ((!text && !media) || !this.allowed(ws, s, text)) return;
     const msg = {
@@ -806,6 +961,7 @@ export class ChatRoom extends DurableObject {
       role: this.roleOf(s),
       rank: this.rankOf(s),
       avatar: s.avatar,
+      ...this.cosmetics(s.username),
       media,
       created_at: Date.now(),
     };
@@ -843,9 +999,13 @@ export class ChatRoom extends DurableObject {
     const say = (message) => reply(ws, { type: "system", message });
     if (!this.checkRateLimit(s)) return reply(ws, { error: "rate_limited" });
     const kind = REPORT_KINDS.includes(data.kind) ? data.kind : "text";
+    const reason = String(data.reason || "").trim().slice(0, 200);
+    if ((kind === "song" || data.reason !== undefined) && reason.length < 3) return say("اكتب سبب البلاغ أولاً.");
     const messageId = String(data.messageId || "").slice(0, 40);
     const found = messageId ? this.messages.find((m) => m.id === messageId) : null;
-    const target = String(found?.username || data.target || "").slice(0, MAX_NAME_LEN);
+    const song = kind === "song" ? this.songs.get(Number(data.songId)) : null;
+    if (kind === "song" && !song) return say("الأغنية لم تعد متوفرة.");
+    const target = String(song?.maker || found?.username || data.target || "").slice(0, MAX_NAME_LEN);
     const lower = target.toLowerCase();
     let text = String(found?.message || data.text || "").slice(0, MAX_MESSAGE_LEN);
     let link = found?.media?.src || this.cleanSrc(data.link, kind === "audio" ? "audio" : "image");
@@ -854,15 +1014,22 @@ export class ChatRoom extends DurableObject {
       text = profile.bio || "";
       link = profile.avatar || "";
     }
+    if (song) {
+      text = song.title;
+      link = song.src;
+    }
     if (!target || (!text && !link)) return;
     if (this.isOwnerName(lower)) return say("لا يمكن الإبلاغ عن هذا المستخدم.");
     if (messageId && this.reports.some((r) => r.messageId === messageId && r.reporter === s.username)) {
       return say("سبق أن أبلغت عن هذه الرسالة.");
     }
-    this.reports.push({ id: crypto.randomUUID(), at: Date.now(), reporter: s.username, target, kind, text, link, messageId });
+    if (song && this.reports.some((r) => r.songId === song.id && r.reporter === s.username)) {
+      return say("سبق أن أبلغت عن هذه الأغنية.");
+    }
+    this.reports.push({ id: crypto.randomUUID(), at: Date.now(), reporter: s.username, target, kind, text, link, messageId, reason, songId: song ? song.id : 0 });
     if (this.reports.length > MAX_REPORTS) this.reports.shift();
     await this.saveReports();
-    await this.record({ action: "بلاغ", target, by: s.username, source: "السكربت", message: text, link });
+    await this.record({ action: "بلاغ", target, by: s.username, source: "السكربت", reason, message: text, link });
     say("تم إرسال البلاغ.");
     if (found?.media) {
       const reporters = new Set(this.reports.filter((r) => r.messageId === messageId).map((r) => r.reporter));
@@ -880,7 +1047,7 @@ export class ChatRoom extends DurableObject {
     const profile = (await this.ctx.storage.get("p:" + lower)) || {};
     const found = this.online(who)[0];
     const rank = this.isOwnerName(lower) ? 4 : found ? this.rankOf(found[1]) : this.ranks[lower]?.rank || 0;
-    reply(ws, { type: "profile", username: who, avatar: profile.avatar || "", bio: profile.bio || "", rank, open: true });
+    reply(ws, { type: "profile", username: who, avatar: profile.avatar || "", bio: profile.bio || "", rank, ...this.cosmetics(who), open: true });
   }
 
   async setProfile(ws, s, data, muted) {
@@ -906,6 +1073,114 @@ export class ChatRoom extends DurableObject {
     this.broadcast({ type: "profile", username: name, avatar: "", bio: "" });
   }
 
+  async setFrame(ws, s, data) {
+    const say = (message) => reply(ws, { type: "system", message });
+    if (!this.checkRateLimit(s)) return reply(ws, { error: "rate_limited" });
+    const lower = s.username.toLowerCase();
+    const frame = String(data.frame || "");
+    if (!this.isVip(lower)) return say("الإطارات لأعضاء VIP فقط.");
+    if (this.frameBlocked(lower)) return say("أنت ممنوع من استخدام الإطارات حاليًا.");
+    if (frame && !FRAMES.includes(frame)) return;
+    if (frame) this.frames[lower] = frame;
+    else delete this.frames[lower];
+    await this.saveKey("frames", this.frames);
+    this.pushCosmetics(s.username);
+    say(frame ? "تم تركيب الإطار." : "تمت إزالة الإطار.");
+  }
+
+  manages(s, song) {
+    if (s.isOwner) return true;
+    if (song.key) return song.key === s.keyHash;
+    return song.maker.toLowerCase() === s.username.toLowerCase();
+  }
+
+  publicSong(song, s) {
+    const { key, ...info } = song;
+    return { ...info, maker: this.shownName(song.maker), vip: this.isVip(song.maker), mine: this.manages(s, song) };
+  }
+
+  quotaKey(s) {
+    return "q:" + (s.keyHash || s.username.toLowerCase());
+  }
+
+  async songsLeft(s) {
+    if (this.rankOf(s) > 0) return -1;
+    const quota = await this.ctx.storage.get(this.quotaKey(s));
+    return Math.max(0, SONG_DAILY_LIMIT - (quota?.day === today() ? quota.count : 0));
+  }
+
+  cleanSong(data) {
+    const title = String(data.title || "").trim().slice(0, MAX_TITLE_LEN);
+    const desc = String(data.desc || "").trim().slice(0, MAX_DESC_LEN);
+    const src = this.cleanSrc(data.src, "audio");
+    const image = data.image ? this.cleanSrc(data.image, "image") : "";
+    if (!title) return { error: "اكتب اسم الأغنية." };
+    if (!src) return { error: "رابط الصوت غير مقبول: رقم من روبلوكس أو رابط مباشر mp3/ogg/wav من catbox.moe أو Discord." };
+    if (data.image && !image) return { error: "رابط الصورة المصغرة غير مقبول." };
+    if (this.containsLink(title) || this.containsLink(desc)) return { error: "الروابط غير مسموحة في الاسم أو الوصف." };
+    return { title, desc, src, image };
+  }
+
+  pushSong(song) {
+    for (const [ws, s] of this.joined()) reply(ws, { type: "song_saved", song: this.publicSong(song, s) });
+  }
+
+  async removeSong(id) {
+    this.songs.delete(id);
+    await this.ctx.storage.delete("song:" + id);
+    this.broadcast({ type: "song_removed", id });
+    this.changed();
+  }
+
+  async handleSong(ws, s, data, muted) {
+    const say = (message) => reply(ws, { type: "system", message });
+    if (!this.checkRateLimit(s)) return reply(ws, { error: "rate_limited" });
+
+    if (data.type === "song_list") {
+      const songs = [...this.songs.values()].sort((a, b) => b.id - a.id).map((song) => this.publicSong(song, s));
+      return reply(ws, { type: "song_list", songs, left: await this.songsLeft(s) });
+    }
+
+    const id = Number(data.id);
+    const old = this.songs.get(id);
+
+    if (data.type === "song_delete") {
+      if (!old) return say("الأغنية لم تعد متوفرة.");
+      if (!this.manages(s, old)) return reply(ws, { error: "not_allowed" });
+      await this.removeSong(id);
+      await this.record({ action: "حذف أغنية", target: old.maker, by: s.username, source: "السكربت", message: old.title, link: old.src });
+      return say("تم حذف الأغنية.");
+    }
+
+    if (data.type !== "song_add" && data.type !== "song_edit") return;
+    if (muted) return say("أنت مكتوم ولا يمكنك نشر أو تعديل الأغاني.");
+    const clean = this.cleanSong(data);
+    if (clean.error) return say(clean.error);
+
+    if (data.type === "song_edit") {
+      if (!old) return say("الأغنية لم تعد متوفرة.");
+      if (!this.manages(s, old)) return reply(ws, { error: "not_allowed" });
+      const song = { ...old, ...clean, edited: Date.now() };
+      this.songs.set(id, song);
+      await this.saveKey("song:" + id, song);
+      this.pushSong(song);
+      return say("تم حفظ تعديل الأغنية.");
+    }
+
+    const left = await this.songsLeft(s);
+    if (left === 0) return say("وصلت إلى الحد اليومي: " + SONG_DAILY_LIMIT + " أغانٍ.");
+    if (this.songs.size >= MAX_SONGS) return say("قائمة الأغاني ممتلئة حاليًا.");
+    this.songSeq += 1;
+    const song = { id: this.songSeq, ...clean, maker: s.username, key: s.keyHash, at: Date.now(), edited: 0 };
+    this.songs.set(song.id, song);
+    await this.ctx.storage.put({ ["song:" + song.id]: song, songSeq: this.songSeq });
+    if (left > 0) await this.saveKey(this.quotaKey(s), { day: today(), count: SONG_DAILY_LIMIT - left + 1 });
+    this.pushSong(song);
+    reply(ws, { type: "song_quota", left: await this.songsLeft(s) });
+    this.changed();
+    say("تم نشر الأغنية.");
+  }
+
   async command(ws, s, text) {
     const [head, name = "", ...rest] = text.trim().split(/\s+/);
     const cmd = head.slice(1).toLowerCase();
@@ -915,7 +1190,7 @@ export class ChatRoom extends DurableObject {
     if (cmd === "help") {
       return say(
         rank === 4
-          ? "الأوامر: /kick /ban /unban /kickall /list /makeadmin الاسم 1-3 /demote /gmute /gunmute"
+          ? "الأوامر: /kick /ban /unban /kickall /list /makeadmin الاسم 1-3 /demote /gmute /gunmute /vip /unvip"
           : rank > 0
           ? "الأمر المتاح: /kick"
           : "ليست لديك صلاحيات إدارية."
@@ -928,9 +1203,9 @@ export class ChatRoom extends DurableObject {
 
     if (cmd === "list" || cmd === "users") {
       const list = this.joined().map(([, x]) => {
-        let entry = x.username;
-        if (x.displayName && x.displayName !== x.username) entry += " [" + x.displayName + "]";
-        if (x.userId) entry += " #" + x.userId;
+        let entry = this.shownName(x.username);
+        if (!x.isOwner && x.displayName && x.displayName !== x.username) entry += " [" + x.displayName + "]";
+        if (!x.isOwner && x.userId) entry += " #" + x.userId;
         if (this.roleOf(x) === "admin") entry += " (ادمن رتبة " + x.rank + ")";
         return entry;
       });
@@ -939,14 +1214,14 @@ export class ChatRoom extends DurableObject {
 
     if (cmd === "kickall") {
       const reason = [name, ...rest].join(" ").trim() || KICK_MESSAGE;
-      const others = this.joined().filter(([t]) => t !== ws);
+      const others = this.joined().filter(([t, x]) => t !== ws && !x.isOwner);
       this.kickList(others, reason, "kick");
       await log("طرد الجميع", "الجميع", reason);
       return say("تم إرسال أمر الطرد لـ " + others.length + " لاعب.");
     }
 
     if (!name) {
-      return say("الصيغة: /kick أو /ban أو /unban أو /gmute أو /gunmute أو /demote ثم الاسم ، /makeadmin الاسم 1-3");
+      return say("الصيغة: /kick أو /ban أو /unban أو /gmute أو /gunmute أو /demote أو /vip أو /unvip ثم الاسم ، /makeadmin الاسم 1-3");
     }
 
     const lower = name.toLowerCase();
@@ -963,14 +1238,18 @@ export class ChatRoom extends DurableObject {
     if (cmd === "kick" || cmd === "ban") {
       const isBan = cmd === "ban";
       const finalReason = reason || KICK_MESSAGE;
-      const found = this.findSessionsByTarget(name);
-      const matches = found.filter((m) => this.canAct(s, m.session));
+      const found = this.findSessionsByTarget(name).filter((m) => m.session !== s);
+      if (new Set(found.map((m) => m.session.username.toLowerCase())).size > 1) {
+        return say("أكثر من لاعب يبدأ بهذا الاسم، اكتب الاسم كاملًا.");
+      }
+      const matches = found.filter((m) => this.canAct(s, m.session) && !m.session.isOwner);
       if (found.length > 0 && matches.length === 0) return reply(ws, { error: "not_allowed" });
 
       if (isBan) {
         const names = matches.length
-          ? matches.filter((m) => !m.session.isOwner).map((m) => m.session.username.toLowerCase())
+          ? matches.map((m) => m.session.username.toLowerCase())
           : !this.isOwnerName(lower) ? [lower] : [];
+        if (!names.length) return say("لا يمكن تطبيق هذا الأمر على المالك.");
         for (const n of names) {
           this.bannedUsers.add(n);
           delete this.until[n];
@@ -990,14 +1269,31 @@ export class ChatRoom extends DurableObject {
       const style = rank === 4 ? (isBan ? "ban" : "kick") : "plain";
       for (const m of matches) {
         await log(isBan ? "حظر دائم" : "طرد", m.session.username, finalReason);
-        reply(m.ws, { error: "kicked", target: m.session.username, reason: finalReason, style });
-        if (isBan && !m.session.isOwner) shut(m.ws);
+        this.kickList([[m.ws, m.session]], finalReason, style);
+        if (isBan) shut(m.ws);
       }
       const names = matches.map((m) => m.session.username).join(", ");
       return say((isBan ? "تم حظر: " : "تم طرد: ") + names + (reason ? " — السبب: " + reason : ""));
     }
 
     if (this.isOwnerName(lower)) return say("لا يمكن تطبيق هذا الأمر على المالك.");
+
+    if (cmd === "vip" || cmd === "unvip") {
+      const real = this.online(name)[0]?.[1].username || name;
+      if (cmd === "vip") {
+        this.vips.add(lower);
+      } else {
+        if (!this.vips.delete(lower)) return say(name + " ليس VIP.");
+        delete this.frames[lower];
+      }
+      await this.saveVips();
+      this.pushCosmetics(real);
+      for (const [t] of this.online(name)) {
+        reply(t, { type: "system", message: cmd === "vip" ? "تم منحك VIP." : "تمت إزالة VIP منك." });
+      }
+      await log(cmd === "vip" ? "منح VIP" : "إزالة VIP", real);
+      return say(cmd === "vip" ? "أصبح " + real + " عضو VIP." : "تمت إزالة VIP من " + real + ".");
+    }
 
     if (cmd === "gmute") {
       this.gmuted.add(lower);
