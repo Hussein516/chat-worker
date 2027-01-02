@@ -23,6 +23,8 @@ const FRAMES = ["ghurab", "gold", "frost"];
 const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
 const MEDIA_TYPES = { image: /\.(png|jpe?g)$/i, audio: /\.(mp3|ogg|wav)$/i };
 const MEDIA_HOSTS_DEFAULT = "files.catbox.moe,litter.catbox.moe,cdn.discordapp.com,media.discordapp.net,i.ibb.co,i.imgur.com";
+const STATUSES = ["متصل", "مشغول", "غير ظاهر"];
+const GRANTS = ["makeadmin", "demote", "vip", "unvip"];
 const REPORT_KINDS = ["text", "image", "audio", "avatar", "bio", "song"];
 const COMMANDS = ["help", "list", "users", "kick", "kickall", "ban", "unban", "gmute", "gunmute", "makeadmin", "makeadmin1", "makeadmin2", "makeadmin3", "demote", "vip", "unvip"];
 const ADMIN_TAIL = "mamamamamammmamalllllllllllllllll";
@@ -45,6 +47,10 @@ export const EXTRA_ACTIONS = {
   frameban: "منع الإطارات",
   frameunban: "السماح بالإطارات",
   delsong: "حذف أغنية",
+  makeadmin: "تعيين أدمن",
+  demote: "إزالة أدمن",
+  vip: "منح VIP",
+  unvip: "إزالة VIP",
 };
 
 const SCRIPT_SOURCES = [
@@ -377,8 +383,78 @@ export class ChatRoom extends DurableObject {
     return { ok: true, msg };
   }
 
+  async promote(ws, s, level) {
+    const lower = s.username.toLowerCase();
+    const token = randomToken();
+    this.ranks[lower] = { rank: level, hash: await sha256(adminTransform(token, level)) };
+    await this.saveKey("ranks", this.ranks);
+    s.rank = level;
+    reply(ws, { type: "admin_token", token, rank: level });
+    this.pushRole(ws, s);
+  }
+
+  async demote(name) {
+    delete this.ranks[name.toLowerCase()];
+    await this.saveKey("ranks", this.ranks);
+    for (const [ws, s] of this.online(name)) {
+      s.rank = 0;
+      this.pushRole(ws, s);
+    }
+  }
+
+  async setVip(name, on) {
+    const lower = name.toLowerCase();
+    if (on) {
+      this.vips.add(lower);
+    } else {
+      if (!this.vips.delete(lower)) return false;
+      delete this.frames[lower];
+    }
+    await this.saveVips();
+    this.pushCosmetics(this.online(name)[0]?.[1].username || name);
+    for (const [ws] of this.online(name)) {
+      reply(ws, { type: "system", message: on ? "تم منحك VIP." : "تمت إزالة VIP منك." });
+    }
+    return true;
+  }
+
+  async grant(d, by) {
+    const kind = d.kind;
+    const name = String(d.target || "").trim();
+    const lower = name.toLowerCase();
+    const fail = (msg) => ({ ok: false, msg });
+    if (!NAME_RULE.test(name)) return fail("اكتب اسم المستخدم كما هو في روبلوكس");
+    const online = this.online(name);
+    if (this.isOwnerName(lower) || online.some(([, x]) => x.isOwner)) return fail("المالك لا يحتاج إلى هذا الأمر");
+    let msg;
+    let extra = "";
+
+    if (kind === "makeadmin") {
+      const level = Number(d.rank);
+      if (![1, 2, 3].includes(level)) return fail("اختر رتبة من 1 إلى 3");
+      if (online.length !== 1) return fail(online.length ? "أكثر من شخص متصل بالاسم نفسه" : "يجب أن يكون الشخص متصلًا ليستلم ملف الأدمن");
+      await this.promote(online[0][0], online[0][1], level);
+      extra = " رتبة " + level;
+      msg = "تم تعيين " + name + " أدمن" + extra;
+    } else if (kind === "demote") {
+      if (!this.ranks[lower]) return fail(name + " ليس أدمن");
+      await this.demote(name);
+      msg = "تمت إزالة " + name + " من الأدمنية";
+    } else if (kind === "vip") {
+      await this.setVip(name, true);
+      msg = "أصبح " + name + " عضو VIP";
+    } else {
+      if (!(await this.setVip(name, false))) return fail(name + " ليس VIP");
+      msg = "تمت إزالة VIP من " + name;
+    }
+
+    await this.record({ action: EXTRA_ACTIONS[kind] + extra, target: name, by, source: "الموقع" });
+    return { ok: true, msg };
+  }
+
   async extraAction(d, by) {
     const kind = d.kind;
+    if (GRANTS.includes(kind)) return this.grant(d, by);
     const name = String(d.target || "").trim();
     const lower = name.toLowerCase();
     const why = String(d.reason || "").trim().slice(0, 200);
@@ -773,6 +849,11 @@ export class ChatRoom extends DurableObject {
     if (this.isOwnerToken(data.token)) s.isOwner = true;
     if (this.isOwnerName(lower) && !s.isOwner) return say("اسم المالك محجوز. اختر اسمًا آخر.");
 
+    if (s.isOwner && this.ranks[lower]) {
+      delete this.ranks[lower];
+      await this.saveKey("ranks", this.ranks);
+    }
+
     const admin = this.ranks[lower];
     if (admin && !s.isOwner) {
       const given = typeof data.adminToken === "string" ? data.adminToken.trim() : "";
@@ -845,7 +926,11 @@ export class ChatRoom extends DurableObject {
       .filter((m) => this.reach(m, s))
       .map(({ scope, room, ...m }) => ({ ...m, ...this.cosmetics(m.username) }));
     reply(ws, { type: "history", messages: history });
-    reply(ws, { type: "presence", users, roles, ranks, avatars, vips, frames });
+    const statuses = {};
+    for (const [, x] of this.joined()) {
+      if (x.status && this.reach(s, x)) statuses[x.username.toLowerCase()] = x.status;
+    }
+    reply(ws, { type: "presence", users, roles, ranks, avatars, vips, frames, statuses });
     reply(ws, { type: "role", role: this.roleOf(s), rank: this.rankOf(s) });
     if (this.pinned.length) reply(ws, { type: "pinned_update", pinned: this.pinned });
     this.broadcast(
@@ -913,6 +998,12 @@ export class ChatRoom extends DurableObject {
     }
     if (data.type === "seen") {
       this.broadcast({ type: "seen", messageId: String(data.messageId || "").slice(0, 40), username: s.username }, s, ws);
+      return;
+    }
+    if (data.type === "status") {
+      if (!STATUSES.includes(data.status) || !this.checkRateLimit(s)) return;
+      s.status = data.status;
+      this.broadcast({ type: "status", username: s.username, status: s.status }, s);
       return;
     }
     if (data.type === "whisper") return this.whisper(ws, s, data, muted);
@@ -1280,17 +1371,7 @@ export class ChatRoom extends DurableObject {
 
     if (cmd === "vip" || cmd === "unvip") {
       const real = this.online(name)[0]?.[1].username || name;
-      if (cmd === "vip") {
-        this.vips.add(lower);
-      } else {
-        if (!this.vips.delete(lower)) return say(name + " ليس VIP.");
-        delete this.frames[lower];
-      }
-      await this.saveVips();
-      this.pushCosmetics(real);
-      for (const [t] of this.online(name)) {
-        reply(t, { type: "system", message: cmd === "vip" ? "تم منحك VIP." : "تمت إزالة VIP منك." });
-      }
+      if (!(await this.setVip(real, cmd === "vip"))) return say(name + " ليس VIP.");
       await log(cmd === "vip" ? "منح VIP" : "إزالة VIP", real);
       return say(cmd === "vip" ? "أصبح " + real + " عضو VIP." : "تمت إزالة VIP من " + real + ".");
     }
@@ -1312,12 +1393,7 @@ export class ChatRoom extends DurableObject {
     }
 
     if (cmd === "demote") {
-      delete this.ranks[lower];
-      await this.saveKey("ranks", this.ranks);
-      for (const [t, x] of this.online(name)) {
-        x.rank = 0;
-        this.pushRole(t, x);
-      }
+      await this.demote(name);
       await log("إزالة أدمن", name);
       return say("تمت إزالة " + name + " من الأدمنية.");
     }
@@ -1329,12 +1405,8 @@ export class ChatRoom extends DurableObject {
       return say(found.length ? "أكثر من شخص متصل بالاسم نفسه، لم يتم التعيين." : "يجب أن يكون الشخص متصلاً ليستلم ملف الأدمن.");
     }
     const [target, ts] = found[0];
-    const token = randomToken();
-    this.ranks[lower] = { rank: level, hash: await sha256(adminTransform(token, level)) };
-    await this.saveKey("ranks", this.ranks);
-    ts.rank = level;
-    reply(target, { type: "admin_token", token, rank: level });
-    this.pushRole(target, ts);
+    if (ts.isOwner) return say("المالك لا يمكنه تعيين نفسه أدمن.");
+    await this.promote(target, ts, level);
     await log("تعيين أدمن رتبة " + level, ts.username);
     return say("تم تعيين " + ts.username + " أدمن رتبة " + level + ".");
   }
